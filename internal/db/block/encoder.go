@@ -214,7 +214,7 @@ func FindSharedPrefixLen(a, b []byte) int {
 
 	var i = 0
 
-	for i < minLen && a[i] != b[i] {
+	for i < minLen && a[i] == b[i] {
 		i++
 	}
 
