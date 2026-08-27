@@ -122,6 +122,28 @@ func (e *BlockEncoder) Push(key, value []byte) error {
 	return e.pushAsRestartKey(key, value)
 }
 
+func trailerLen(nOffsets int) int {
+	return (nOffsets * SizeOfRestartKeyOffset) + // Restart Offsets
+		SizeOfRestartCount + // Restart count
+		SizeOfFooterAndChecksum // Footer + checksum
+}
+
+// Commit serializes the block; it is called automatically when a Push does not fit
+func (e *BlockEncoder) Commit() error {
+	if e.committed {
+		return ErrCommitted
+	}
+	return e.commit()
+}
+
+func (e *BlockEncoder) Bytes() []byte {
+	return e.buf
+}
+
+func (e *BlockEncoder) KvCount() int {
+	return int(e.kvCount)
+}
+
 // commit serializes the offset lookup-section and the footer
 func (e *BlockEncoder) commit() error {
 	// Layout at the end of the block is
@@ -135,12 +157,7 @@ func (e *BlockEncoder) commit() error {
 	// [ Footer Metadata  (4B) ]
 	// [ Checksum 		  (4B) ]
 
-	lastSectionLen :=
-		(len(e.offsets) * SizeOfUint16) + // Restart Offsets
-			SizeOfUint16 + // Restart count
-			SizeOfFooter // Footer size
-
-	paddingLen := e.cfg.BlockSize - lastSectionLen
+	paddingLen := e.cfg.BlockSize - len(e.buf) - trailerLen(len(e.offsets))
 	if paddingLen < 0 {
 		panic(fmt.Sprintf("block padding before last section (len %d) cannot be < 0", paddingLen))
 	}
@@ -228,7 +245,7 @@ func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
 			VaruintLength(len(value)) + // Value length field
 			len(value) // Actual value
 
-	if len(e.buf)+spaceNeeded+int(SizeOfRestartKeyOffsets) > e.cfg.BlockSize {
+	if len(e.buf)+spaceNeeded+trailerLen(len(e.offsets)+1) > e.cfg.BlockSize {
 		err := e.commit()
 		if err != nil {
 			return fmt.Errorf("commit error: %w", err)
@@ -246,16 +263,9 @@ func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
 	e.offsets = append(e.offsets, offs)
 
 	bufLenBefore := len(e.buf)
-	var err error
 
-	// Write Key Length // TODO: single bytes don't need append
-	e.buf, err = binary.Append(
-		e.buf,
-		binary.BigEndian,
-		EncodeKeySize(len(key))) // Encode key length field
-	if err != nil {
-		return fmt.Errorf("write key len: %w", err)
-	}
+	// Write Key Length
+	e.buf = append(e.buf, EncodeKeySize(len(key)))
 
 	// Write Key
 	e.buf = append(e.buf, key...)
@@ -267,7 +277,7 @@ func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
 	e.buf = append(e.buf, value...)
 
 	// Check for length invariant
-	if len(e.buf) != bufLenBefore {
+	if len(e.buf)-bufLenBefore != spaceNeeded {
 		panic(fmt.Sprintf("Invalid encoder buffer length after pushing restart key. Before %d After %d", bufLenBefore, len(e.buf)))
 	}
 
@@ -284,7 +294,7 @@ func (e *BlockEncoder) pushAsDeltaKey(key, value []byte) error {
 			VaruintLength(len(value)) + // Value length
 			len(value) // Actual value
 
-	if len(e.buf)+spaceNeeded > e.cfg.BlockSize {
+	if len(e.buf)+spaceNeeded+trailerLen(len(e.offsets)) > e.cfg.BlockSize {
 		err := e.commit()
 		if err != nil {
 			return fmt.Errorf("commit error: %w", err)
@@ -294,27 +304,18 @@ func (e *BlockEncoder) pushAsDeltaKey(key, value []byte) error {
 
 	// Updates encoder state
 	e.keepLastKey(key)
-	e.restartKeysCount++
 	e.kvCount++
 
 	bufLenBefore := len(e.buf)
-	var err error
 
 	// Write Shared Prefix Length
-	e.buf, err = binary.Append(e.buf, binary.BigEndian, sharedPrefixLen)
-	if err != nil {
-		return fmt.Errorf("write shared prefix: %w", err)
-	}
+	e.buf = append(e.buf, EncodeKeySize(sharedPrefixLen))
 
 	// Write Compressed Key Length
-	compressedLen := EncodeKeySize(len(key) - sharedPrefixLen)
-	e.buf, err = binary.Append(e.buf, binary.BigEndian, compressedLen)
-	if err != nil {
-		return fmt.Errorf("write compressed key len: %w", err)
-	}
+	e.buf = append(e.buf, EncodeKeySize(len(key)-sharedPrefixLen))
 
 	// Write Key
-	e.buf = append(e.buf, key...)
+	e.buf = append(e.buf, key[sharedPrefixLen:]...)
 
 	// Write Value Length
 	e.buf = binary.AppendUvarint(e.buf, uint64(len(value)))
