@@ -7,17 +7,20 @@ import (
 	"math/bits"
 	"unsafe"
 
+	"hedgedb/go/internal/db/keys"
+
 	"github.com/cespare/xxhash"
 	"golang.org/x/exp/constraints"
 )
 
-// Constants
-const MaxKeyLen = 255
-const MinKeyLen = 1
+// Constants, re-exported from the keys package so the block format keeps a
+// self-contained vocabulary
+const MaxKeyLen = keys.MaxKeyLen
+const MinKeyLen = keys.MinKeyLen
 
 var (
 	ErrCommitted     = errors.New("block encoder is already committed")
-	ErrInvalidKeyLen = fmt.Errorf("invalid key size: it should be between %d and %d", MinKeyLen, MaxKeyLen)
+	ErrInvalidKeyLen = keys.ErrInvalidKeyLen
 	ErrBufferFull    = errors.New("buffer full")
 )
 
@@ -42,7 +45,7 @@ type BlockCfg struct {
 func DefaultBlockCfg() BlockCfg {
 	return BlockCfg{
 		BlockSize:        4 * 1024,
-		RestartGroupSize: 16,
+		RestartGroupSize: 4,
 	}
 }
 
@@ -217,13 +220,11 @@ func (e *BlockEncoder) keepLastKey(src []byte) {
 }
 
 func EncodeKeySize(v int) byte {
-	// The correctness of Encode/DecodeKeySize is strictly dependent on Min and Max Key len
-	return uint8(v)
+	return keys.EncodeKeySize(v)
 }
 
 func DecodeKeySize(v byte) int {
-	// The correctness of Encode/DecodeKeySize is strictly dependent on Min and Max Key len
-	return int(v)
+	return keys.DecodeKeySize(v)
 }
 
 func FindSharedPrefixLen(a, b []byte) int {
