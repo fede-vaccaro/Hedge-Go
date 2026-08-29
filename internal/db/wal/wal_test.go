@@ -40,8 +40,8 @@ type decodedEntry struct {
 	value []byte
 }
 
-// decodeEntry reads one entry off buf, mirroring appendEntry field by field and
-// verifying its checksum. It returns the entry and how many bytes it spanned
+// decodeEntry mirrors encodeEntry field by field, verifying the checksum, and
+// returns the entry with how many bytes it spanned
 func decodeEntry(t *testing.T, buf []byte, pos int) (decodedEntry, int) {
 	t.Helper()
 
@@ -100,7 +100,6 @@ func decodeEntry(t *testing.T, buf []byte, pos int) (decodedEntry, int) {
 	return decodedEntry{seqNr: decodeSeqNr(encodedSeqNr), key: key, value: value}, pos
 }
 
-// decodeFile decodes every entry of one log file
 func decodeFile(t *testing.T, path string) []decodedEntry {
 	t.Helper()
 
@@ -114,6 +113,18 @@ func decodeFile(t *testing.T, path string) []decodedEntry {
 		var entry decodedEntry
 		entry, pos = decodeEntry(t, buf, pos)
 		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// decodeSlot decodes a whole slot: Append picks the file, so most assertions
+// cannot look at just one
+func decodeSlot(t *testing.T, dir string, slotIdx, nThreads int) []decodedEntry {
+	t.Helper()
+
+	var entries []decodedEntry
+	for i := range nThreads {
+		entries = append(entries, decodeFile(t, filepath.Join(dir, FileName(i, slotIdx)))...)
 	}
 	return entries
 }
@@ -153,7 +164,7 @@ func TestNewCreatesFiles(t *testing.T) {
 			t.Fatalf("FileName(%d, %d) is %q, want %q", i, slotIdx, name, want)
 		}
 
-		// A pre-allocated but empty file must still report a zero size, so that
+		// A pre-allocated but empty file must still report a zero size, so
 		// appends land at offset 0 and replay sees no trailing zeros
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
@@ -180,7 +191,7 @@ func TestNewReopensWithoutTruncating(t *testing.T) {
 	cfg := Config{BasePath: dir, NThreads: 1, FileSizeHint: 1 << 16}
 
 	w := newTestWAL(t, cfg)
-	if err := w.Append(0, 7, []byte("key"), []byte("value")); err != nil {
+	if err := w.Append(7, []byte("key"), []byte("value")); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	if err := w.Close(); err != nil {
@@ -232,7 +243,7 @@ func TestAppendEntryFormat(t *testing.T) {
 	const seqNr = 41
 	key, value := []byte("some-key"), []byte("some-value")
 
-	if err := w.Append(0, seqNr, key, value); err != nil {
+	if err := w.Append(seqNr, key, value); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -272,7 +283,7 @@ func TestAppendZeroSeqNrIsNeverZeroOnDisk(t *testing.T) {
 	dir := t.TempDir()
 	w := newTestWAL(t, Config{BasePath: dir, NThreads: 1})
 
-	if err := w.Append(0, 0, []byte("k"), nil); err != nil {
+	if err := w.Append(0, []byte("k"), nil); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -300,7 +311,7 @@ func TestAppendRoundTrip(t *testing.T) {
 		key := generateRandBytes(rng, keys.MinKeyLen+rng.IntN(keys.MaxKeyLen-keys.MinKeyLen+1))
 		value := generateRandBytes(rng, rng.IntN(4096))
 
-		if err := w.Append(0, uint64(i), key, value); err != nil {
+		if err := w.Append(uint64(i), key, value); err != nil {
 			t.Fatalf("Append %d: %v", i, err)
 		}
 
@@ -334,7 +345,7 @@ func TestAppendEmptyValue(t *testing.T) {
 	dir := t.TempDir()
 	w := newTestWAL(t, Config{BasePath: dir, NThreads: 1})
 
-	if err := w.Append(0, 1, []byte("k"), nil); err != nil {
+	if err := w.Append(1, []byte("k"), nil); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -355,7 +366,7 @@ func TestAppendMaxSizes(t *testing.T) {
 	key := generateRandBytes(rng, keys.MaxKeyLen)
 	value := generateRandBytes(rng, MaxValueLen)
 
-	if err := w.Append(0, 1, key, value); err != nil {
+	if err := w.Append(1, key, value); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 
@@ -373,24 +384,21 @@ func TestAppendValidation(t *testing.T) {
 	w := newTestWAL(t, Config{BasePath: dir, NThreads: 2})
 
 	tests := []struct {
-		name      string
-		threadIdx int
-		seqNr     uint64
-		key       []byte
-		value     []byte
-		want      error
+		name  string
+		seqNr uint64
+		key   []byte
+		value []byte
+		want  error
 	}{
-		{"negative thread index", -1, 0, []byte("k"), nil, ErrInvalidThreadIdx},
-		{"thread index past the last file", 2, 0, []byte("k"), nil, ErrInvalidThreadIdx},
-		{"empty key", 0, 0, nil, nil, keys.ErrInvalidKeyLen},
-		{"oversized key", 0, 0, make([]byte, keys.MaxKeyLen+1), nil, keys.ErrInvalidKeyLen},
-		{"oversized value", 0, 0, []byte("k"), make([]byte, MaxValueLen+1), ErrValueTooLarge},
-		{"sequence number overflow", 0, math.MaxUint64, []byte("k"), nil, ErrSeqNrOverflow},
+		{"empty key", 0, nil, nil, keys.ErrInvalidKeyLen},
+		{"oversized key", 0, make([]byte, keys.MaxKeyLen+1), nil, keys.ErrInvalidKeyLen},
+		{"oversized value", 0, []byte("k"), make([]byte, MaxValueLen+1), ErrValueTooLarge},
+		{"sequence number overflow", math.MaxUint64, []byte("k"), nil, ErrSeqNrOverflow},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := w.Append(tt.threadIdx, tt.seqNr, tt.key, tt.value); !errors.Is(err, tt.want) {
+			if err := w.Append(tt.seqNr, tt.key, tt.value); !errors.Is(err, tt.want) {
 				t.Fatalf("Append returned %v, want %v", err, tt.want)
 			}
 		})
@@ -417,7 +425,7 @@ func TestAppendAfterClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	if err := w.Append(0, 0, []byte("k"), nil); !errors.Is(err, ErrClosed) {
+	if err := w.Append(0, []byte("k"), nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Append after Close returned %v, want %v", err, ErrClosed)
 	}
 	if err := w.Close(); err != nil {
@@ -427,25 +435,27 @@ func TestAppendAfterClose(t *testing.T) {
 
 func TestAppendConcurrent(t *testing.T) {
 	dir := t.TempDir()
-	const nThreads, entriesPerThread = 8, 500
+	// More writers than files, so that the local index has to hand the same
+	// file to two goroutines and the file lock is what keeps entries whole
+	const nFiles, nWriters, entriesPerWriter = 4, 16, 500
 
-	w := newTestWAL(t, Config{BasePath: dir, SlotIdx: 1, NThreads: nThreads, FileSizeHint: 1 << 20})
+	w := newTestWAL(t, Config{BasePath: dir, SlotIdx: 1, NThreads: nFiles, FileSizeHint: 1 << 20})
 
 	var wg sync.WaitGroup
-	for threadIdx := range nThreads {
+	for writer := range nWriters {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 
-			// One writer per file: the sequence numbers of a thread are
-			// strided so an entry can be traced back to its writer
-			for i := range entriesPerThread {
-				seqNr := uint64(i*nThreads + threadIdx)
-				key := fmt.Appendf(nil, "key-%03d-%05d", threadIdx, i)
-				value := bytes.Repeat([]byte{byte('a' + threadIdx)}, 64)
+			// Sequence numbers are strided so an entry can be traced back to
+			// its writer whichever file it ended up in
+			for i := range entriesPerWriter {
+				seqNr := uint64(i*nWriters + writer)
+				key := fmt.Appendf(nil, "key-%03d-%05d", writer, i)
+				value := bytes.Repeat([]byte{byte('a' + writer)}, 64)
 
-				if err := w.Append(threadIdx, seqNr, key, value); err != nil {
-					t.Errorf("Append(%d, %d): %v", threadIdx, seqNr, err)
+				if err := w.Append(seqNr, key, value); err != nil {
+					t.Errorf("Append(%d): %v", seqNr, err)
 					return
 				}
 			}
@@ -453,22 +463,48 @@ func TestAppendConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	for threadIdx := range nThreads {
-		entries := decodeFile(t, filepath.Join(dir, FileName(threadIdx, 1)))
-		if len(entries) != entriesPerThread {
-			t.Fatalf("file %d holds %d entries, want %d", threadIdx, len(entries), entriesPerThread)
+	// decodeFile already fails on a torn entry: an interleaved write breaks the
+	// framing or the checksum of whatever follows it
+	seen := make(map[uint64]decodedEntry, nWriters*entriesPerWriter)
+	for i := range nFiles {
+		for _, entry := range decodeFile(t, filepath.Join(dir, FileName(i, 1))) {
+			if _, dup := seen[entry.seqNr]; dup {
+				t.Fatalf("sequence number %d was written twice", entry.seqNr)
+			}
+			seen[entry.seqNr] = entry
 		}
+	}
+	if len(seen) != nWriters*entriesPerWriter {
+		t.Fatalf("slot holds %d entries, want %d", len(seen), nWriters*entriesPerWriter)
+	}
 
-		for i, entry := range entries {
-			if want := uint64(i*nThreads + threadIdx); entry.seqNr != want {
-				t.Fatalf("file %d entry %d: sequence number is %d, want %d", threadIdx, i, entry.seqNr, want)
+	for writer := range nWriters {
+		for i := range entriesPerWriter {
+			seqNr := uint64(i*nWriters + writer)
+			entry, ok := seen[seqNr]
+			if !ok {
+				t.Fatalf("writer %d entry %d is missing", writer, i)
 			}
-			if want := fmt.Appendf(nil, "key-%03d-%05d", threadIdx, i); !bytes.Equal(entry.key, want) {
-				t.Fatalf("file %d entry %d: key is %q, want %q", threadIdx, i, entry.key, want)
+			if want := fmt.Appendf(nil, "key-%03d-%05d", writer, i); !bytes.Equal(entry.key, want) {
+				t.Fatalf("entry %d: key is %q, want %q", seqNr, entry.key, want)
 			}
-			if want := bytes.Repeat([]byte{byte('a' + threadIdx)}, 64); !bytes.Equal(entry.value, want) {
-				t.Fatalf("file %d entry %d: value is not the one its writer appended", threadIdx, i)
+			if want := bytes.Repeat([]byte{byte('a' + writer)}, 64); !bytes.Equal(entry.value, want) {
+				t.Fatalf("entry %d: value is not the one its writer appended", seqNr)
 			}
+		}
+	}
+
+	// A writer serializes its own appends, so whatever subset of them landed in
+	// one file must still be in the order it wrote
+	for i := range nFiles {
+		lastOf := make(map[int]int, nWriters)
+		for _, entry := range decodeFile(t, filepath.Join(dir, FileName(i, 1))) {
+			writer := int(entry.seqNr) % nWriters
+			idx := int(entry.seqNr) / nWriters
+			if last, ok := lastOf[writer]; ok && idx <= last {
+				t.Fatalf("file %d: writer %d entry %d follows its entry %d", i, writer, idx, last)
+			}
+			lastOf[writer] = idx
 		}
 	}
 }
@@ -480,7 +516,7 @@ func TestReset(t *testing.T) {
 	w := newTestWAL(t, Config{BasePath: dir, NThreads: nThreads, FileSizeHint: 1 << 16})
 
 	for i := range nThreads {
-		if err := w.Append(i, uint64(i), []byte("key"), []byte("value")); err != nil {
+		if err := w.Append(uint64(i), []byte("key"), []byte("value")); err != nil {
 			t.Fatalf("Append %d: %v", i, err)
 		}
 	}
@@ -503,14 +539,13 @@ func TestReset(t *testing.T) {
 		}
 	}
 
-	// The WAL stays usable, and appends restart at offset 0
-	if err := w.Append(0, 99, []byte("after"), []byte("reset")); err != nil {
+	if err := w.Append(99, []byte("after"), []byte("reset")); err != nil {
 		t.Fatalf("Append after Reset: %v", err)
 	}
 
-	entries := decodeFile(t, filepath.Join(dir, FileName(0, 0)))
+	entries := decodeSlot(t, dir, 0, nThreads)
 	if len(entries) != 1 {
-		t.Fatalf("file holds %d entries after Reset, want 1", len(entries))
+		t.Fatalf("slot holds %d entries after Reset, want 1", len(entries))
 	}
 	if entries[0].seqNr != 99 {
 		t.Fatalf("entry sequence number is %d, want 99", entries[0].seqNr)

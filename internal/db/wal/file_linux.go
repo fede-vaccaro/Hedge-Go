@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// preallocate reserves size bytes of blocks for f without moving its end of
-// file, so appends still start at offset 0
+// preallocate reserves blocks without moving the end of file, so appends still
+// start at offset 0
 func preallocate(f *os.File, size int64) error {
 	if size == 0 {
 		return nil

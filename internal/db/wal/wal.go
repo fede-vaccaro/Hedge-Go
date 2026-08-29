@@ -1,9 +1,7 @@
-// Package wal implements the write-ahead log: a set of pre-allocated,
-// append-only files, one per writer thread, holding checksummed key-value
-// entries until they are folded into an SST.
+// Package wal implements the write-ahead log: pre-allocated append-only files
+// holding checksummed key-value entries until they are folded into an SST.
 //
-// Only the write path is implemented so far: replay, fsync and the
-// fsync-interval bookkeeping are still missing.
+// Only the write path exists so far: replay and fsync are still missing.
 package wal
 
 import (
@@ -13,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"unsafe"
 
 	"hedgedb/go/internal/db/keys"
@@ -20,26 +19,22 @@ import (
 	"github.com/cespare/xxhash"
 )
 
-// FilePrefix names every file this package writes; a WAL file is
-// "<FilePrefix>.<threadIdx>.<slotIdx>"
+// FilePrefix starts every log file name: "<FilePrefix>.<threadIdx>.<slotIdx>"
 const FilePrefix = "log"
 
 // MaxValueLen is dictated by the 2-byte value length field of an entry
 const MaxValueLen = math.MaxUint16
 
-// Sizes of the fixed-width fields of an entry
 const (
 	SizeOfSeqNr    = int(unsafe.Sizeof(uint64(0)))
 	SizeOfKeyLen   = int(unsafe.Sizeof(byte(0)))
 	SizeOfValueLen = int(unsafe.Sizeof(uint16(0)))
 	SizeOfChecksum = int(unsafe.Sizeof(uint32(0)))
 
-	// EntryOverhead is what an entry costs on top of its key and value
 	EntryOverhead = SizeOfSeqNr + SizeOfKeyLen + SizeOfValueLen + SizeOfChecksum
 )
 
-// defaultEntryBufCap sizes a writer's assembly buffer for the entries it is
-// expected to see; a larger entry grows the buffer once and it stays grown
+// defaultEntryBufCap fits a typical entry; a larger one grows the buffer once
 const defaultEntryBufCap = EntryOverhead + keys.MaxKeyLen + 1024
 
 var (
@@ -61,13 +56,13 @@ type Config struct {
 
 const cacheLineSize = 64
 
-// walFileState is the per-writer state; walFile pads it so that two writers
-// appending to two different files never share a cache line, the way the C++
-// pads its aligned_counter
+// lock guards the whole state: the local index steers writers towards distinct
+// files, it does not guarantee it
 type walFileState struct {
 	f            *os.File
 	buf          []byte // Assembly buffer, one whole entry, refilled per append
 	bytesWritten uint64
+	lock         sync.Mutex
 }
 
 type walFile struct {
@@ -75,33 +70,31 @@ type walFile struct {
 	_ [walFilePadding]byte
 }
 
-// A writer gets two cache lines even though its state now fits in one: Go does
-// not align slice elements to a cache line, so only the padding guarantees that
-// two live states never land on the same one. Deriving the padding from the
-// state means it cannot drift, and a state that outgrows the two lines fails to
-// compile on a negative array length
+// Two cache lines per writer: Go does not align slice elements, so only the
+// padding keeps two live states off one line. A state that outgrows them fails
+// to compile on a negative array length
 const walFilePadding = 2*cacheLineSize - unsafe.Sizeof(walFileState{})
 
-// WAL is a set of pre-allocated log files, one per writer thread. A single
-// file is written by a single thread at a time
+// WAL is a set of pre-allocated log files that Append spreads writers over
 type WAL struct {
 	cfg   Config
 	files []walFile
 }
 
-// FileName is the name of the log file thread threadIdx writes in slot slotIdx
 func FileName(threadIdx, slotIdx int) string {
 	return fmt.Sprintf("%s.%d.%d", FilePrefix, threadIdx, slotIdx)
 }
 
-// EntryLen is the on-disk size of an entry holding a key and a value of the
-// given lengths
+func (w *WAL) fileFor(localIdx int64) int {
+	return int(localIdx % int64(len(w.files)))
+}
+
+// EntryLen is the on-disk size of an entry holding a key and value that long
 func EntryLen(keyLen, valueLen int) int {
 	return EntryOverhead + keyLen + valueLen
 }
 
-// New opens (creating them if needed) the NThreads log files of one slot,
-// pre-allocating each to FileSizeHint bytes
+// New opens, creating them if needed, the NThreads log files of one slot
 func New(cfg Config) (*WAL, error) {
 	if cfg.BasePath == "" {
 		return nil, ErrInvalidBasePath
@@ -141,20 +134,18 @@ func New(cfg Config) (*WAL, error) {
 		// pages around only evicts something more useful
 		dropPageCache(f)
 
-		w.files[i].walFileState = newWalFileState(f)
+		w.files[i].init(f)
 	}
 
 	return w, nil
 }
 
-func newWalFileState(f *os.File) walFileState {
-	return walFileState{
-		f:   f,
-		buf: make([]byte, 0, defaultEntryBufCap),
-	}
+// init arms a writer in place: the state holds a lock and must not be copied
+func (wf *walFile) init(f *os.File) {
+	wf.f = f
+	wf.buf = make([]byte, 0, defaultEntryBufCap)
 }
 
-// closeOpened closes the first n files, used to unwind a partial New
 func (w *WAL) closeOpened(n int) {
 	for i := range n {
 		if w.files[i].f != nil {
@@ -163,14 +154,15 @@ func (w *WAL) closeOpened(n int) {
 	}
 }
 
-// Append writes one entry to the log file of thread threadIdx.
-//
-// It is safe for concurrent use only when every goroutine passes a distinct
-// threadIdx: one file, one writer
-func (w *WAL) Append(threadIdx int, seqNr uint64, key, value []byte) error {
-	if threadIdx < 0 || threadIdx >= len(w.files) {
-		return fmt.Errorf("%w: got %d, have %d files", ErrInvalidThreadIdx, threadIdx, len(w.files))
-	}
+// Append writes one entry to the log file the caller's local index picks, so a
+// goroutine that stays on one OS thread keeps appending to the same file. It is
+// safe for concurrent use: the index is a hint, the file is locked for the write
+func (w *WAL) Append(seqNr uint64, key, value []byte) error {
+	localIdx := acquireLocalIndex()
+	defer releaseLocalIndex(localIdx)
+
+	fileIdx := w.fileFor(*localIdx)
+
 	if len(key) < keys.MinKeyLen || len(key) > keys.MaxKeyLen {
 		return keys.ErrInvalidKeyLen
 	}
@@ -181,21 +173,25 @@ func (w *WAL) Append(threadIdx int, seqNr uint64, key, value []byte) error {
 		return ErrSeqNrOverflow
 	}
 
-	wf := &w.files[threadIdx]
+	wf := &w.files[fileIdx]
+
+	wf.lock.Lock()
+	defer wf.lock.Unlock()
+
 	if wf.f == nil {
 		return ErrClosed
 	}
 
 	entry := wf.encodeEntry(seqNr, key, value)
 
-	// One Write on an O_APPEND descriptor lands as one atomic append, which is
-	// what keeps a concurrently written log file parseable
+	// One Write on an O_APPEND descriptor is one atomic append, which is what
+	// keeps a concurrently written log file parseable
 	n, err := wf.f.Write(entry)
 	if err != nil {
-		return fmt.Errorf("writing entry to wal file %d: %w", threadIdx, err)
+		return fmt.Errorf("writing entry to wal file %d: %w", fileIdx, err)
 	}
 	if want := EntryLen(len(key), len(value)); n != want {
-		return fmt.Errorf("partial write to wal file %d: %d != %d", threadIdx, n, want)
+		return fmt.Errorf("partial write to wal file %d: %d != %d", fileIdx, n, want)
 	}
 
 	wf.bytesWritten += uint64(n)
@@ -207,9 +203,8 @@ func (w *WAL) Append(threadIdx int, seqNr uint64, key, value []byte) error {
 //	[ seq_nr + 1 (8B) | key len (1B) ] [ key ]
 //	[ value len  (2B) ] [ value ] [ checksum (4B) ]
 //
-// all integers big-endian, the checksum being the low 32 bits of the xxhash of
-// everything before it. The returned slice aliases the buffer and is valid
-// until the next call for this writer
+// all integers big-endian, the checksum the low 32 bits of the xxhash of
+// everything before it. The result aliases the buffer until the next call
 func (wf *walFile) encodeEntry(seqNr uint64, key, value []byte) []byte {
 	if n := EntryLen(len(key), len(value)); cap(wf.buf) < n {
 		wf.buf = make([]byte, 0, n)
@@ -222,20 +217,22 @@ func (wf *walFile) encodeEntry(seqNr uint64, key, value []byte) []byte {
 	buf = binary.BigEndian.AppendUint16(buf, uint16(len(value)))
 	buf = append(buf, value...)
 
-	// The entry is contiguous, so the checksum is a one-shot hash of it
 	buf = binary.BigEndian.AppendUint32(buf, uint32(xxhash.Sum64(buf)))
 
 	wf.buf = buf
 	return buf
 }
 
-// BytesWritten reports how much thread threadIdx has appended since the WAL was
-// opened or last Reset. It is what the fsync interval will key off
+// BytesWritten is what thread threadIdx has appended since New or the last
+// Reset; the fsync interval will key off it
 func (w *WAL) BytesWritten(threadIdx int) (uint64, error) {
 	if threadIdx < 0 || threadIdx >= len(w.files) {
 		return 0, fmt.Errorf("%w: got %d, have %d files", ErrInvalidThreadIdx, threadIdx, len(w.files))
 	}
-	return w.files[threadIdx].bytesWritten, nil
+	wf := &w.files[threadIdx]
+	wf.lock.Lock()
+	defer wf.lock.Unlock()
+	return wf.bytesWritten, nil
 }
 
 // Reset empties every log file and re-arms its pre-allocation, so the WAL can
@@ -245,21 +242,22 @@ func (w *WAL) Reset() error {
 
 	for i := range w.files {
 		wf := &w.files[i]
+
+		wf.lock.Lock()
 		if wf.f == nil {
+			wf.lock.Unlock()
 			errs = append(errs, fmt.Errorf("resetting wal file %d: %w", i, ErrClosed))
 			continue
 		}
 
 		if err := wf.f.Truncate(0); err != nil {
 			errs = append(errs, fmt.Errorf("truncating wal file %d: %w", i, err))
-			continue
-		}
-		if err := preallocate(wf.f, w.cfg.FileSizeHint); err != nil {
+		} else if err := preallocate(wf.f, w.cfg.FileSizeHint); err != nil {
 			errs = append(errs, fmt.Errorf("pre-allocating wal file %d: %w", i, err))
-			continue
+		} else {
+			wf.bytesWritten = 0
 		}
-
-		wf.bytesWritten = 0
+		wf.lock.Unlock()
 	}
 
 	return errors.Join(errs...)
@@ -271,21 +269,22 @@ func (w *WAL) Close() error {
 
 	for i := range w.files {
 		wf := &w.files[i]
-		if wf.f == nil {
-			continue
+
+		wf.lock.Lock()
+		if wf.f != nil {
+			if err := wf.f.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("closing wal file %d: %w", i, err))
+			}
+			wf.f = nil
 		}
-		if err := wf.f.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("closing wal file %d: %w", i, err))
-		}
-		wf.f = nil
+		wf.lock.Unlock()
 	}
 
 	return errors.Join(errs...)
 }
 
-// encodeSeqNr shifts the sequence number by one so that a zero, which is what a
-// pre-allocated but never written region reads back as, marks an unwritten
-// entry to the replayer
+// encodeSeqNr shifts by one so that a zero, which is what a pre-allocated but
+// never written region reads back as, marks an unwritten entry to the replayer
 func encodeSeqNr(seqNr uint64) uint64 {
 	return seqNr + 1
 }

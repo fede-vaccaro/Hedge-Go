@@ -4,8 +4,8 @@ package wal
 
 import "os"
 
-// preallocate has no portable counterpart to fallocate(2): the file is grown
-// sparsely and shrunk back, which reserves nothing but keeps New's contract
+// There is no portable fallocate(2): growing the file sparsely and shrinking it
+// back reserves nothing, but keeps New's contract
 func preallocate(f *os.File, size int64) error {
 	if size == 0 {
 		return nil
