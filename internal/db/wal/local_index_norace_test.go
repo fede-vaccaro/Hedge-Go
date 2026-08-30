@@ -1,10 +1,5 @@
 //go:build !race
 
-// These tests seed an index into the pool and expect to get that one back. The
-// race detector makes sync.Pool drop a random quarter of its puts, so the
-// premise does not hold there and the file is left out of that build; what can
-// be checked without the pool is in local_index_test.go, which always builds.
-
 package wal
 
 import (
@@ -14,7 +9,6 @@ import (
 	"testing"
 )
 
-// seedLocalIndex leaves idx as the index the next call on this thread picks up
 func seedLocalIndex(idx int64) {
 	drainLocalIndexPool()
 
@@ -50,7 +44,6 @@ func TestAppendFollowsLocalIndex(t *testing.T) {
 
 	w := newTestWAL(t, Config{BasePath: dir, SlotIdx: slotIdx, NThreads: nFiles, FileSizeHint: 1 << 16})
 
-	// Two full turns, so the wrap-around is covered too
 	const nAppends = nFiles * 2
 
 	for i := range nAppends {

@@ -1,14 +1,8 @@
 package csl
 
-// Iterator is a forward cursor over the bottom layer of the list, which holds
-// every node in key order. It is the ordered scan a memtable flush needs;
-// findNode only ever exposes single nodes.
-//
-// A cursor is invalidated by nothing — the list never unlinks a node while a
-// reader can still reach it — but it does observe concurrent Adds: a node
-// linked at layer 0 shows up even before it is fully linked at its upper
-// layers, which is correct, since Add publishes the node only after it is
-// fully built.
+// Iterator is a forward cursor over every node of the list, in key order. It
+// observes concurrent Adds and is never invalidated: the list never unlinks a
+// node a reader can still reach.
 type Iterator struct {
 	s    *ConcurrentSkiplist
 	curr *node
@@ -21,9 +15,6 @@ func (s *ConcurrentSkiplist) First() Iterator {
 
 // SeekGE returns a cursor on the first entry that is not less than (key, seq),
 // or an invalid cursor if there is none.
-//
-// The descent mirrors findNode's, minus the preds/succs bookkeeping: the node
-// it lands on is the one findNode would leave in succs[0].
 func (s *ConcurrentSkiplist) SeekGE(key []byte, seq uint64) Iterator {
 	var (
 		pred = s.head
@@ -61,7 +52,6 @@ func (it *Iterator) Key() []byte {
 	return it.curr.Key()
 }
 
-// Seq is the sequence number of the version under the cursor.
 func (it *Iterator) Seq() uint64 {
 	return it.curr.seq
 }
@@ -71,7 +61,6 @@ func (it *Iterator) Value() []byte {
 	return it.curr.Value()
 }
 
-// Tag is the byte stored in front of the value under the cursor.
 func (it *Iterator) Tag() byte {
 	return it.curr.Tag()
 }

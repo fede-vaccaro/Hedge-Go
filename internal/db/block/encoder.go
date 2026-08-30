@@ -13,8 +13,6 @@ import (
 	"golang.org/x/exp/constraints"
 )
 
-// Constants, re-exported from the keys package so the block format keeps a
-// self-contained vocabulary
 const MaxKeyLen = keys.MaxKeyLen
 const MinKeyLen = keys.MinKeyLen
 
@@ -33,10 +31,9 @@ const (
 	SizeOfRestartKeyOffset   = SizeOfUint16
 	SizeOfRestartKeyOffsets  = SizeOfUint16
 	SizeOfRestartCount       = SizeOfUint16
-	offsetBufInitialCapacity = MaxKeyLen * 2 // The capacity is arbitrary, should fit most use cases without reallocation
+	offsetBufInitialCapacity = MaxKeyLen * 2
 )
 
-// Encoders
 type BlockCfg struct {
 	BlockSize        int
 	RestartGroupSize int // Must be a power of 2
@@ -97,8 +94,7 @@ func NewEncoderWithBuf(cfg BlockCfg, buf []byte) *BlockEncoder {
 	}
 }
 
-// Reset brings the BlockEncoder back to the original state
-// It is useful for avoiding slice reallocations
+// Reset brings the encoder back to its initial state, keeping its buffers.
 func (e *BlockEncoder) Reset() {
 	e.buf = e.buf[:0]
 	e.lastKey = e.lastKey[:0]
@@ -126,12 +122,11 @@ func (e *BlockEncoder) Push(key, value []byte) error {
 }
 
 func trailerLen(nOffsets int) int {
-	return (nOffsets * SizeOfRestartKeyOffset) + // Restart Offsets
-		SizeOfRestartCount + // Restart count
-		SizeOfFooterAndChecksum // Footer + checksum
+	return (nOffsets * SizeOfRestartKeyOffset) +
+		SizeOfRestartCount + SizeOfFooterAndChecksum
 }
 
-// Commit serializes the block; it is called automatically when a Push does not fit
+// Commit serializes the block; a Push that does not fit does it automatically.
 func (e *BlockEncoder) Commit() error {
 	if e.committed {
 		return ErrCommitted
@@ -147,19 +142,7 @@ func (e *BlockEncoder) KvCount() int {
 	return int(e.kvCount)
 }
 
-// commit serializes the offset lookup-section and the footer
 func (e *BlockEncoder) commit() error {
-	// Layout at the end of the block is
-	//
-	// ...
-	// [ Restart Offset 1 (2B) ]
-	// [ Restart Offset 0 (2B) ]
-	// [ Restart Offset   (2B) ]
-	// [ Restart Offset M (2B) ]
-	// [ Restart Count    (2B) ]
-	// [ Footer Metadata  (4B) ]
-	// [ Checksum 		  (4B) ]
-
 	paddingLen := e.cfg.BlockSize - len(e.buf) - trailerLen(len(e.offsets))
 	if paddingLen < 0 {
 		panic(fmt.Sprintf("block padding before last section (len %d) cannot be < 0", paddingLen))
@@ -167,36 +150,30 @@ func (e *BlockEncoder) commit() error {
 
 	var err error
 
-	// Write padding
 	e.buf = append(e.buf, make([]byte, paddingLen)...)
 
-	// Write restart offsets
 	e.buf, err = binary.Append(e.buf, binary.BigEndian, e.offsets)
 	if err != nil {
 		return fmt.Errorf("write offset: %w", err)
 	}
 
-	// Write restart count
 	e.buf, err = binary.Append(e.buf, binary.BigEndian, uint16(len(e.offsets)))
 	if err != nil {
 		return fmt.Errorf("write restart count: %w", err)
 	}
 
-	// Prepare & Write Footer
 	e.footer.KvCount = uint16(e.kvCount)
 	e.buf, err = binary.Append(e.buf, binary.BigEndian, e.footer)
 	if err != nil {
 		return fmt.Errorf("write footer: %w", err)
 	}
 
-	// Prepare & Write Checksum
 	checksum32 := uint32(xxhash.Sum64(e.buf))
 	e.buf, err = binary.Append(e.buf, binary.BigEndian, checksum32)
 	if err != nil {
 		return fmt.Errorf("write checksum: %w", err)
 	}
 
-	// Final size check
 	if len(e.buf) != e.cfg.BlockSize {
 		panic(fmt.Sprintf("invalid written block size: %d but should be %d", len(e.buf), e.cfg.BlockSize))
 	}
@@ -239,12 +216,16 @@ func FindSharedPrefixLen(a, b []byte) int {
 	return i
 }
 
+func restartSize(keyLen, valueLen int) int {
+	return SizeOfByte + keyLen + VaruintLength(valueLen) + valueLen
+}
+
+func (cfg BlockCfg) Fits(keyLen, valueLen int) bool {
+	return restartSize(keyLen, valueLen)+trailerLen(1) <= cfg.BlockSize
+}
+
 func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
-	spaceNeeded :=
-		SizeOfByte + // Key length field
-			len(key) + // Actual key
-			VaruintLength(len(value)) + // Value length field
-			len(value) // Actual value
+	spaceNeeded := restartSize(len(key), len(value))
 
 	if len(e.buf)+spaceNeeded+trailerLen(len(e.offsets)+1) > e.cfg.BlockSize {
 		err := e.commit()
@@ -254,30 +235,23 @@ func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
 		return ErrBufferFull
 	}
 
-	// Update encoder state
 	e.keepLastKey(key)
 	e.restartKeysCount++
 	e.kvCount++
 
-	// Update restart key offset vec
 	offs := uint16(len(e.buf))
 	e.offsets = append(e.offsets, offs)
 
 	bufLenBefore := len(e.buf)
 
-	// Write Key Length
 	e.buf = append(e.buf, EncodeKeySize(len(key)))
 
-	// Write Key
 	e.buf = append(e.buf, key...)
 
-	// Write Value Length (Varint)
 	e.buf = binary.AppendUvarint(e.buf, uint64(len(value)))
 
-	// Write Value
 	e.buf = append(e.buf, value...)
 
-	// Check for length invariant
 	if len(e.buf)-bufLenBefore != spaceNeeded {
 		panic(fmt.Sprintf("Invalid encoder buffer length after pushing restart key. Before %d After %d", bufLenBefore, len(e.buf)))
 	}
@@ -288,12 +262,8 @@ func (e *BlockEncoder) pushAsRestartKey(key, value []byte) error {
 func (e *BlockEncoder) pushAsDeltaKey(key, value []byte) error {
 	sharedPrefixLen := FindSharedPrefixLen(e.lastKey, key)
 
-	spaceNeeded :=
-		SizeOfByte + // Shared Prefix Length
-			SizeOfByte + // Prefix-Compressed Key Length
-			len(key) - sharedPrefixLen + // Prefix-Compressed Key
-			VaruintLength(len(value)) + // Value length
-			len(value) // Actual value
+	spaceNeeded := 2*SizeOfByte + len(key) - sharedPrefixLen +
+		VaruintLength(len(value)) + len(value)
 
 	if len(e.buf)+spaceNeeded+trailerLen(len(e.offsets)) > e.cfg.BlockSize {
 		err := e.commit()
@@ -303,25 +273,19 @@ func (e *BlockEncoder) pushAsDeltaKey(key, value []byte) error {
 		return ErrBufferFull
 	}
 
-	// Updates encoder state
 	e.keepLastKey(key)
 	e.kvCount++
 
 	bufLenBefore := len(e.buf)
 
-	// Write Shared Prefix Length
 	e.buf = append(e.buf, EncodeKeySize(sharedPrefixLen))
 
-	// Write Compressed Key Length
 	e.buf = append(e.buf, EncodeKeySize(len(key)-sharedPrefixLen))
 
-	// Write Key
 	e.buf = append(e.buf, key[sharedPrefixLen:]...)
 
-	// Write Value Length
 	e.buf = binary.AppendUvarint(e.buf, uint64(len(value)))
 
-	// Write Value
 	e.buf = append(e.buf, value...)
 
 	if len(e.buf)-bufLenBefore != spaceNeeded {

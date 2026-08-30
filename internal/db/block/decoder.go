@@ -22,14 +22,13 @@ var (
 	ErrChecksumInvalid = errors.New("checksum mismatch")
 )
 
-// Values up to this size are decoded without growing the iterator buffer
 const defaultValueCapacity = 512
 
 type BlockIterator struct {
 	buf bytes.Reader
 
-	keyPairIdx           int // absolute index, within the block, of the next pair to decode
-	skippedKeyPairsCount int // absolute index of the first pair this iterator decodes
+	keyPairIdx           int
+	skippedKeyPairsCount int
 	keyPairsInBlockCount int
 	restartGroupSize     int
 
@@ -48,8 +47,6 @@ func NewBlockIterator(
 	return it
 }
 
-// reset re-points the iterator at buf, keeping the key and value buffers so a
-// reused iterator decodes without allocating
 func (i *BlockIterator) reset(
 	buf []byte,
 	skippedKeyPairsCount int,
@@ -81,7 +78,8 @@ func (i *BlockIterator) ValueRef() []byte {
 	return i.value
 }
 
-// Forward decodes the next key-value pair, returning io.EOF at the end of the block
+// Forward decodes the next key-value pair, returning io.EOF at the end of the
+// block. It overwrites what KeyRef and ValueRef returned.
 func (i *BlockIterator) Forward() error {
 	if i.keyPairIdx >= i.keyPairsInBlockCount {
 		return io.EOF
@@ -105,8 +103,8 @@ func (i *BlockIterator) IsBlockFullyRead() bool {
 	return i.keyPairIdx >= i.keyPairsInBlockCount
 }
 
-// IsRestartGroupFullyRead tells the end of the starting restart group apart from
-// the end of the block; past it the iterator keeps decoding into the next group
+// IsRestartGroupFullyRead tells the end of the starting restart group apart
+// from the end of the block; past it the iterator decodes into the next group.
 func (i *BlockIterator) IsRestartGroupFullyRead() bool {
 	return i.keyPairIdx-i.skippedKeyPairsCount >= i.restartGroupSize ||
 		i.IsBlockFullyRead()
@@ -121,13 +119,11 @@ func (i *BlockIterator) growValueIfNeeded(n int) {
 }
 
 func (i *BlockIterator) decodeValue() error {
-	// Decode Value Size
 	decodedValueLen, err := binary.ReadUvarint(&i.buf)
 	if err != nil {
 		return fmt.Errorf("reading uvarint length: %w", err)
 	}
 
-	// Read Value
 	i.growValueIfNeeded(int(decodedValueLen))
 	if _, err := io.ReadFull(&i.buf, i.value); err != nil {
 		return fmt.Errorf("reading value of %d bytes: %w", decodedValueLen, err)
@@ -137,14 +133,12 @@ func (i *BlockIterator) decodeValue() error {
 }
 
 func (i *BlockIterator) decodeRestartKey() error {
-	// Decode Key Size
 	keySizeByte, err := i.buf.ReadByte()
 	if err != nil {
 		return fmt.Errorf("reading key length: %w", err)
 	}
 	keySize := DecodeKeySize(keySizeByte)
 
-	// Read Key
 	i.key = i.key[:keySize]
 	if _, err := io.ReadFull(&i.buf, i.key); err != nil {
 		return fmt.Errorf("reading restart key of %d bytes: %w", keySize, err)
@@ -154,13 +148,11 @@ func (i *BlockIterator) decodeRestartKey() error {
 }
 
 func (i *BlockIterator) decodeDeltaKey() error {
-	// Get Shared Prefix Length
 	sharedPrefixByte, err := i.buf.ReadByte()
 	if err != nil {
 		return fmt.Errorf("reading shared prefix length: %w", err)
 	}
 
-	// Get Delta Key Length
 	deltaKeyLengthByte, err := i.buf.ReadByte()
 	if err != nil {
 		return fmt.Errorf("reading delta key length: %w", err)
@@ -172,7 +164,6 @@ func (i *BlockIterator) decodeDeltaKey() error {
 		return fmt.Errorf("decoded key length %d exceeds %d", keyLength, MaxKeyLen)
 	}
 
-	// Read Delta Key
 	i.key = i.key[:keyLength]
 	if _, err := io.ReadFull(&i.buf, i.key[sharedPrefixLength:]); err != nil {
 		return fmt.Errorf("reading delta key of %d bytes: %w", keyLength-sharedPrefixLength, err)
@@ -191,7 +182,7 @@ type BlockDecoder struct {
 	restartCount uint16
 	err          error
 
-	it BlockIterator // Shared by findKey and BlockIter, so neither allocates
+	it BlockIterator
 }
 
 func NewBlockDecoder(cfg BlockCfg, buf []byte) *BlockDecoder {
@@ -202,7 +193,6 @@ func NewBlockDecoder(cfg BlockCfg, buf []byte) *BlockDecoder {
 	}
 }
 
-// readTrailer deserializes the footer, the restart count and the restart offsets
 func (d *BlockDecoder) readTrailer() error {
 	if d.buf == nil {
 		return ErrBufIsNil
@@ -268,7 +258,6 @@ func (d *BlockDecoder) Find(key []byte) ([]byte, error) {
 }
 
 func (d *BlockDecoder) findKey(target []byte) ([]byte, error) {
-	// Binary Search over Restart Keys
 	offsIdx := sort.Search(len(d.offsets), func(n int) bool {
 		offs := int(d.offsets[n])
 		keySize := DecodeKeySize(d.buf[offs])
@@ -277,7 +266,7 @@ func (d *BlockDecoder) findKey(target []byte) ([]byte, error) {
 	}) - 1
 
 	if offsIdx < 0 {
-		return nil, nil // Ok, not Found
+		return nil, nil
 	}
 
 	skippedKvs := offsIdx * d.cfg.RestartGroupSize
@@ -290,7 +279,6 @@ func (d *BlockDecoder) findKey(target []byte) ([]byte, error) {
 		int(d.footer.KvCount),
 		d.cfg.RestartGroupSize)
 
-	// Linear search
 	for {
 		err := it.Forward()
 		if err != nil {
@@ -330,7 +318,7 @@ func (d *BlockDecoder) KvCount() (int, error) {
 
 // BlockIter returns the decoder's own iterator, rewound to the start of the
 // block. It is the same iterator Find drives, so a Find, a second BlockIter or
-// an All invalidates any iteration already in flight
+// an All invalidates any iteration already in flight.
 func (d *BlockDecoder) BlockIter() (*BlockIterator, error) {
 	if !d.initialized {
 		err := d.init()
@@ -348,8 +336,8 @@ func (d *BlockDecoder) BlockIter() (*BlockIterator, error) {
 	return &d.it, nil
 }
 
-// All iterates over the whole block; a decoding failure stops it, see Err.
-// It borrows the decoder's iterator, so do not call Find while ranging over it
+// All iterates over the whole block; a decoding failure stops it, see Err. It
+// borrows the decoder's iterator, so do not call Find while ranging over it.
 func (d *BlockDecoder) All() (iter.Seq2[[]byte, []byte], error) {
 	it, err := d.BlockIter()
 	if err != nil {

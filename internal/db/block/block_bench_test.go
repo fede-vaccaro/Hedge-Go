@@ -11,7 +11,6 @@ import (
 	"testing"
 )
 
-// More pairs than a block can hold, so every benchmark fills one up
 const benchNumPairs = 512
 
 type benchCase struct {
@@ -20,7 +19,6 @@ type benchCase struct {
 	valueLen  int
 }
 
-// key24/value100 are the sizes the C++ benchtool runs with
 var benchCases = []benchCase{
 	{16, 4, 16},
 	{24, 8, 100},
@@ -51,7 +49,6 @@ func benchPairs(c benchCase) (keys, values [][]byte) {
 	return keys, values
 }
 
-// benchBlock encodes one committed block and returns it with the pairs that fit
 func benchBlock(b *testing.B, cfg BlockCfg, c benchCase) ([]byte, [][]byte, [][]byte) {
 	b.Helper()
 
@@ -112,7 +109,6 @@ func BenchmarkBlockEncode(b *testing.B) {
 	}
 }
 
-// BenchmarkBlockIterate decodes a whole block from scratch, checksum included
 func BenchmarkBlockIterate(b *testing.B) {
 	cfg := DefaultBlockCfg()
 
@@ -146,8 +142,6 @@ func BenchmarkBlockIterate(b *testing.B) {
 	}
 }
 
-// BenchmarkBlockIterateDirect walks the block through BlockIter and Forward:
-// the same traversal as BenchmarkBlockIterate, without the All closure
 func BenchmarkBlockIterateDirect(b *testing.B) {
 	cfg := DefaultBlockCfg()
 
@@ -186,7 +180,6 @@ func BenchmarkBlockIterateDirect(b *testing.B) {
 	}
 }
 
-// Lookup strategies compared by BenchmarkBlockFind
 var findStrategies = []struct {
 	name string
 	find func(*BlockDecoder, []byte) ([]byte, error)
@@ -197,7 +190,6 @@ var findStrategies = []struct {
 	{"binary_restarts_skip_values", findSkipValues},
 }
 
-// findLinearRestarts walks the restart offsets instead of binary searching them
 func findLinearRestarts(d *BlockDecoder, target []byte) ([]byte, error) {
 	offsIdx := -1
 	for n := range d.offsets {
@@ -237,7 +229,6 @@ func findLinearRestarts(d *BlockDecoder, target []byte) ([]byte, error) {
 	return nil, nil
 }
 
-// findFullScan ignores the restart offsets and decodes the block from the start
 func findFullScan(d *BlockDecoder, target []byte) ([]byte, error) {
 	it := NewBlockIterator(d.buf, 0, int(d.footer.KvCount), d.cfg.RestartGroupSize)
 
@@ -256,8 +247,6 @@ func findFullScan(d *BlockDecoder, target []byte) ([]byte, error) {
 	return nil, nil
 }
 
-// findSkipValues scans the restart group over the raw buffer, stepping over the
-// value bytes instead of copying every one of them out
 func findSkipValues(d *BlockDecoder, target []byte) ([]byte, error) {
 	offsIdx := sort.Search(len(d.offsets), func(n int) bool {
 		offs := int(d.offsets[n])
@@ -342,8 +331,6 @@ func reportKeyRate(b *testing.B, keys int) {
 	b.ReportMetric(float64(keys)/float64(b.N), "keys/op")
 }
 
-// TestFindStrategiesAgree guards the benchmark: a faster lookup is only
-// meaningful if it returns what Find returns
 func TestFindStrategiesAgree(t *testing.T) {
 	cfg := DefaultBlockCfg()
 	dist := dataDistribution{numericRange{16, 32}, numericRange{1, 6}, numericRange{16, 256}}

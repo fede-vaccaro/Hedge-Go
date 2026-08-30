@@ -14,7 +14,6 @@ import (
 	"hedgedb/go/internal/db/keys"
 )
 
-// newTestMemtable takes the chunk size; 0 leaves DefaultChunkSize.
 func newTestMemtable(t *testing.T, chunk int64) *Memtable {
 	t.Helper()
 
@@ -27,13 +26,10 @@ func newTestMemtable(t *testing.T, chunk int64) *Memtable {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// The arena is C memory the collector cannot reclaim.
 	t.Cleanup(m.Close)
 	return m
 }
 
-// testKey spreads i over the key space with a Fibonacci-hashing multiply, the
-// same trick the benchmarks use, so insertion order is not sorted order.
 func testKey(i int) []byte {
 	k := make([]byte, 16)
 	binary.BigEndian.PutUint64(k, uint64(i)*0x9E3779B97F4A7C15)
@@ -82,7 +78,6 @@ func TestPutGet(t *testing.T) {
 func TestGetMissing(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
-	// An empty memtable: the seek runs straight off the end of the list.
 	if _, _, found := m.Get(testKey(0)); found {
 		t.Fatal("Get on an empty memtable reported found")
 	}
@@ -91,7 +86,6 @@ func TestGetMissing(t *testing.T) {
 		mustPut(t, m, testKey(i), testValue(i), uint64(i), KindValue)
 	}
 
-	// Absent keys, so the seek lands on a neighbour instead of the end.
 	for i := 100; i < 200; i++ {
 		if _, _, found := m.Get(testKey(i)); found {
 			t.Fatalf("Get(absent key %d) reported found", i)
@@ -104,8 +98,6 @@ func TestNewestVersionWins(t *testing.T) {
 
 	key := []byte("the-key")
 
-	// Written out of seqNr order on purpose: ordering is the skiplist's job,
-	// not the caller's.
 	for _, seqNr := range []uint64{3, 1, 7, 2, 5} {
 		mustPut(t, m, key, fmt.Appendf(nil, "v%d", seqNr), seqNr, KindValue)
 	}
@@ -144,12 +136,10 @@ func TestTombstoneFound(t *testing.T) {
 		t.Errorf("value = %q, want nil", value)
 	}
 
-	// The older version is still there, for the flush to drop.
 	if got := m.Len(); got != 2 {
 		t.Errorf("Len() = %d, want 2", got)
 	}
 
-	// A newer value resurrects the key.
 	mustPut(t, m, key, []byte("back"), 3, KindValue)
 	value, kind, found = m.Get(key)
 	if !found || kind != KindValue || !bytes.Equal(value, []byte("back")) {
@@ -203,8 +193,6 @@ func TestIterateOrder(t *testing.T) {
 	}
 }
 
-// TestIterateNewestOnly is the pass the flush will run: one sorted sweep
-// keeping the first occurrence of each user key.
 func TestIterateNewestOnly(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
@@ -248,7 +236,7 @@ func TestSeek(t *testing.T) {
 
 	tests := []struct {
 		seek string
-		want string // "" means the cursor should be exhausted
+		want string
 	}{
 		{"a", "a"},
 		{"b", "c"},
@@ -276,9 +264,6 @@ func TestSeek(t *testing.T) {
 	}
 }
 
-// TestSeekPicksVersion pins the (key, seqNr) ordering: seeking with a seqNr
-// lands on the newest version that is no newer than it, which is what an
-// MVCC snapshot read will need.
 func TestSeekPicksVersion(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
@@ -309,8 +294,6 @@ func TestSeekPicksVersion(t *testing.T) {
 	}
 }
 
-// TestCallerBufferReuse is the contract that lets a caller hand Put a scratch
-// buffer: the memtable copies both key and value.
 func TestCallerBufferReuse(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
@@ -324,7 +307,6 @@ func TestCallerBufferReuse(t *testing.T) {
 		mustPut(t, m, key, value[:len(testValue(i))], uint64(i), KindValue)
 	}
 
-	// Scribble over the buffers the caller reused.
 	for i := range key {
 		key[i] = 0xFF
 	}
@@ -343,10 +325,7 @@ func TestCallerBufferReuse(t *testing.T) {
 	}
 }
 
-// TestGrowsPastOneChunk: a chunk is a step, not a wall. The memtable keeps
-// taking writes long after the first one is full.
 func TestGrowsPastOneChunk(t *testing.T) {
-	// Room for a handful of entries, no more.
 	const chunk = 1024
 	m := newTestMemtable(t, chunk)
 
@@ -366,7 +345,6 @@ func TestGrowsPastOneChunk(t *testing.T) {
 		t.Errorf("Size() = %d, not a whole number of %d-byte chunks", got, chunk)
 	}
 
-	// Everything is still there on both sides of the boundaries.
 	for i := range 200 {
 		if _, _, found := m.Get(testKey(i)); !found {
 			t.Fatalf("Get(key %d): not found", i)
@@ -382,7 +360,6 @@ func TestGrowsPastOneChunk(t *testing.T) {
 	}
 }
 
-// TestClose: the one thing that gives the C memory back.
 func TestClose(t *testing.T) {
 	m, err := New(DefaultConfig())
 	if err != nil {
@@ -428,15 +405,12 @@ func TestDuplicateSeqNr(t *testing.T) {
 		t.Errorf("Len() = %d after a rejected Put, want %d", got, lenBefore)
 	}
 
-	// The rejected write left the older version alone.
 	if v, _, _ := m.Get(key); !bytes.Equal(v, []byte("first")) {
 		t.Errorf("Get after a rejected Put = %q, want %q", v, "first")
 	}
 
-	// The same key at another seqNr is a different entry, and fine.
 	mustPut(t, m, key, []byte("second"), 2, KindValue)
 
-	// A different key at the same seqNr is a different entry too.
 	mustPut(t, m, []byte("other-key"), []byte("x"), 1, KindValue)
 }
 
@@ -458,7 +432,6 @@ func TestInvalidKeyLen(t *testing.T) {
 		})
 	}
 
-	// The bounds themselves are fine.
 	mustPut(t, m, bytes.Repeat([]byte("k"), keys.MinKeyLen), []byte("v"), 1, KindValue)
 	mustPut(t, m, bytes.Repeat([]byte("k"), keys.MaxKeyLen), []byte("v"), 2, KindValue)
 }
@@ -492,8 +465,6 @@ func TestNewRejectsBadConfig(t *testing.T) {
 	}
 }
 
-// TestConcurrentPutThenIterate is the reason this package is worth running
-// under -race: concurrent writers on one memtable, then one ordered sweep.
 func TestConcurrentPutThenIterate(t *testing.T) {
 	m := newTestMemtable(t, 16<<20)
 
@@ -506,8 +477,6 @@ func TestConcurrentPutThenIterate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Strided, so the threads interleave across the key space
-			// instead of each owning a contiguous run.
 			for i := start; i < n; i += numThreads {
 				if err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
 					t.Errorf("Put(key %d): %v", i, err)
@@ -545,8 +514,6 @@ func TestConcurrentPutThenIterate(t *testing.T) {
 	}
 }
 
-// TestConcurrentGetDuringPut checks a reader never observes a half-built
-// entry while writers are running.
 func TestConcurrentGetDuringPut(t *testing.T) {
 	m := newTestMemtable(t, 16<<20)
 
@@ -575,7 +542,7 @@ func TestConcurrentGetDuringPut(t *testing.T) {
 			for i := range n {
 				value, kind, found := m.Get(testKey(i))
 				if !found {
-					continue // not written yet
+					continue
 				}
 				if kind != KindValue || !bytes.Equal(value, testValue(i)) {
 					t.Errorf("Get(key %d) = (%q, %v), want (%q, value)",

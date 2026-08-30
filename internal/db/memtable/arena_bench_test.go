@@ -7,31 +7,10 @@ import (
 	"testing"
 )
 
-// These benchmarks measure the hand-out on its own, because in a full Put it is
-// buried under the skiplist descent, which costs far more than any allocator.
-//
-// Three variants, same work, same shape, so their ns/op compare directly:
-//
-//   - striped: one shard per P, what the memtable uses.
-//   - single: one shard for everyone. Every writer CASes the same line, and
-//     entries from different cores share cache lines.
-//   - make: one heap allocation per entry, which is what Put did before the
-//     arena — and memory the collector has to sweep.
-//
-//	go test ./internal/db/memtable -run XXX -bench ArenaAlloc -cpu=1,4,12,24
-
-// benchAllocSize is one entry's worth of hand-out: a 24-byte key, the tag byte
-// and a 100-byte value, the sizes the C++ benchtool runs with.
 const benchAllocSize = benchKeyLen + entryOverhead + benchValueLen
 
-// benchAllocsPerThread is how many hand-outs each goroutine takes per
-// iteration: enough that a thread works its way through several chunks, so the
-// number includes the swaps a real writer pays for.
 const benchAllocsPerThread = 5_000
 
-// runAllocBench drives numThreads goroutines through alloc. reset runs with the
-// timer stopped before every iteration, since a bump pointer cannot be rewound,
-// and is where the previous iteration's arena is freed.
 func runAllocBench(b *testing.B, numThreads int, reset func(), alloc func()) {
 	b.Helper()
 
@@ -88,23 +67,16 @@ func BenchmarkArenaAlloc(b *testing.B) {
 			})
 		}
 
-		// The baseline: what Put did before the arena.
 		b.Run(fmt.Sprintf("make/threads=%d", numThreads), func(b *testing.B) {
 			runAllocBench(b, numThreads,
 				func() {},
 				func() {
-					// Kept alive to the end of the iteration,
-					// as an entry would be, so this pays for
-					// real heap growth and not just a stack
-					// slot.
 					sink(make([]byte, benchAllocSize))
 				})
 		})
 	}
 }
 
-// sink keeps a buffer from being optimised away or stack-allocated.
-//
 //go:noinline
 func sink(buf []byte) {
 	if len(buf) == 0 {
@@ -115,8 +87,6 @@ func sink(buf []byte) {
 
 var sunk atomic.Pointer[[]byte]
 
-// BenchmarkPutShards is the end-to-end question striping was meant to answer:
-// what the shard count is worth once the skiplist descent is in the picture too.
 func BenchmarkPutShards(b *testing.B) {
 	ks := benchKeys(benchN)
 	value := make([]byte, benchValueLen)

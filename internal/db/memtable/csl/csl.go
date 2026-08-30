@@ -99,6 +99,10 @@ func unlock(locks *[numLevels]*sync.Mutex, count int) {
 // there. Both key and value are copied; tag is stored alongside the value and
 // means nothing here.
 func (s *ConcurrentSkiplist) Add(key []byte, seq uint64, tag byte, value []byte) bool {
+	return s.AddWithAllocator(s.alloc, key, seq, tag, value)
+}
+
+func (s *ConcurrentSkiplist) AddWithAllocator(alloc Allocator, key []byte, seq uint64, tag byte, value []byte) bool {
 	var (
 		preds = [numLevels]*node{}
 		succs = [numLevels]*node{}
@@ -148,7 +152,7 @@ func (s *ConcurrentSkiplist) Add(key []byte, seq uint64, tag byte, value []byte)
 			continue
 		}
 
-		newNode := newNode(s.alloc, key, seq, tag, value, int(topLayer))
+		newNode := newNode(alloc, key, seq, tag, value, int(topLayer))
 
 		for layer := int32(0); layer <= topLayer; layer++ {
 			newNode.nextPtrAt(layer).Store(succs[layer])
@@ -228,8 +232,7 @@ func (s *ConcurrentSkiplist) Remove(key []byte, seq uint64) bool {
 }
 
 // Get returns the tag and value stored at exactly (key, seq), borrowed from
-// the allocator. Looking up the newest version of a key is a SeekGE with
-// seq = math.MaxUint64.
+// the allocator. The newest version of a key is a SeekGE with seq = MaxUint64.
 func (s *ConcurrentSkiplist) Get(key []byte, seq uint64) (byte, []byte, bool) {
 	var (
 		preds = [numLevels]*node{}

@@ -7,25 +7,6 @@ import (
 	"unsafe"
 )
 
-// A node is one hand-out from the allocator, sized to its key:
-//
-//	| flags(4) numNexts(4) seq(8) valPtr(8) valLen(4) keyLen(2) pad(2) lock(8) |
-//	| next0(8) next1(8) ... next[numNexts-1] | key bytes ... |
-//
-// The key is inlined behind the tower so that comparing it reads memory the
-// node fetch already brought in, rather than chasing a slice header out to
-// some unrelated address. The value gets a second hand-out of its own, laid
-// out | tag(1) | value bytes |: it is never on the search path, and keeping it
-// out keeps nodes dense.
-//
-// Why this is safe in memory the collector never scans: every pointer a node
-// holds — its next pointers, its valPtr — points into the allocator's own
-// memory, and the list holds the allocator for its whole life, so the chunks
-// stay owned by something the collector can see and nothing here is ever the
-// sole reference to anything. Go moves neither, so the raw pointers stay put.
-// The flip side is that everything dies with the allocator: Key() and Value()
-// are borrowed for exactly that long, and the memtable's arena frees its
-// chunks whole.
 type node struct {
 	flags    atomic.Uint32
 	numNexts uint32
@@ -50,7 +31,7 @@ const (
 	ptrSize  = unsafe.Sizeof(nodePtr{})
 )
 
-// The layout above is a contract: these stop compiling if a field moves.
+// Compile-time assertions on the node layout.
 const (
 	_ = uint(towerOff - 40)
 	_ = uint(40 - towerOff)
@@ -67,11 +48,6 @@ func EntrySize(keyLen, valueLen int) int {
 	return int(node + align8(uintptr(valueLen)+1))
 }
 
-// newNode builds the whole node: both key and value are copied, so neither
-// caller buffer is retained. Every request is rounded to a multiple of 8, which
-// is what keeps the next hand-out aligned well enough to hold a node — an
-// allocator that hands out C memory aligns nothing on its own, and does not
-// zero it either, hence the clear.
 func newNode(alloc Allocator, key []byte, seq uint64, tag byte, value []byte, level int) *node {
 	numNexts := uintptr(level) + 1
 
@@ -100,26 +76,19 @@ func newNode(alloc Allocator, key []byte, seq uint64, tag byte, value []byte, le
 	return n
 }
 
-// Key borrows the node's own bytes; it dies with the allocator.
 func (n *node) Key() []byte {
 	key := unsafe.Add(unsafe.Pointer(n), towerOff+uintptr(n.numNexts)*ptrSize)
 	return unsafe.Slice((*byte)(key), n.keyLen)
 }
 
-// Value borrows the node's value hand-out, past the tag byte; it dies with the
-// allocator.
 func (n *node) Value() []byte {
 	return unsafe.Slice((*byte)(unsafe.Add(n.valPtr, 1)), n.valLen)
 }
 
-// Tag is the byte the value hand-out opens with, whatever the caller means by
-// it.
 func (n *node) Tag() byte {
 	return *(*byte)(n.valPtr)
 }
 
-// less and eq are memtable_cmp from ../HedgeDB/src/db/skiplist.h: user key
-// ascending, seqNr descending, so the newest version of a key sorts first.
 func (n *node) less(key []byte, seq uint64) bool {
 	if c := bytes.Compare(n.Key(), key); c != 0 {
 		return c < 0

@@ -40,8 +40,6 @@ type decodedEntry struct {
 	value []byte
 }
 
-// decodeEntry mirrors encodeEntry field by field, verifying the checksum, and
-// returns the entry with how many bytes it spanned
 func decodeEntry(t *testing.T, buf []byte, pos int) (decodedEntry, int) {
 	t.Helper()
 
@@ -117,8 +115,6 @@ func decodeFile(t *testing.T, path string) []decodedEntry {
 	return entries
 }
 
-// decodeSlot decodes a whole slot: Append picks the file, so most assertions
-// cannot look at just one
 func decodeSlot(t *testing.T, dir string, slotIdx, nThreads int) []decodedEntry {
 	t.Helper()
 
@@ -164,8 +160,6 @@ func TestNewCreatesFiles(t *testing.T) {
 			t.Fatalf("FileName(%d, %d) is %q, want %q", i, slotIdx, name, want)
 		}
 
-		// A pre-allocated but empty file must still report a zero size, so
-		// appends land at offset 0 and replay sees no trailing zeros
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatalf("stat %q: %v", name, err)
@@ -255,7 +249,6 @@ func TestAppendEntryFormat(t *testing.T) {
 		t.Fatalf("file is %d bytes, want %d", got, want)
 	}
 
-	// The sequence number is stored shifted by one, so 0 keeps meaning "unwritten"
 	if got := binary.BigEndian.Uint64(buf); got != seqNr+1 {
 		t.Fatalf("encoded sequence number is %d, want %d", got, seqNr+1)
 	}
@@ -404,7 +397,6 @@ func TestAppendValidation(t *testing.T) {
 		})
 	}
 
-	// A rejected append must not leave anything behind
 	for i := range 2 {
 		info, err := os.Stat(filepath.Join(dir, FileName(i, 0)))
 		if err != nil {
@@ -435,8 +427,6 @@ func TestAppendAfterClose(t *testing.T) {
 
 func TestAppendConcurrent(t *testing.T) {
 	dir := t.TempDir()
-	// More writers than files, so that the local index has to hand the same
-	// file to two goroutines and the file lock is what keeps entries whole
 	const nFiles, nWriters, entriesPerWriter = 4, 16, 500
 
 	w := newTestWAL(t, Config{BasePath: dir, SlotIdx: 1, NThreads: nFiles, FileSizeHint: 1 << 20})
@@ -447,8 +437,6 @@ func TestAppendConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			// Sequence numbers are strided so an entry can be traced back to
-			// its writer whichever file it ended up in
 			for i := range entriesPerWriter {
 				seqNr := uint64(i*nWriters + writer)
 				key := fmt.Appendf(nil, "key-%03d-%05d", writer, i)
@@ -463,8 +451,6 @@ func TestAppendConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	// decodeFile already fails on a torn entry: an interleaved write breaks the
-	// framing or the checksum of whatever follows it
 	seen := make(map[uint64]decodedEntry, nWriters*entriesPerWriter)
 	for i := range nFiles {
 		for _, entry := range decodeFile(t, filepath.Join(dir, FileName(i, 1))) {
@@ -494,8 +480,6 @@ func TestAppendConcurrent(t *testing.T) {
 		}
 	}
 
-	// A writer serializes its own appends, so whatever subset of them landed in
-	// one file must still be in the order it wrote
 	for i := range nFiles {
 		lastOf := make(map[int]int, nWriters)
 		for _, entry := range decodeFile(t, filepath.Join(dir, FileName(i, 1))) {

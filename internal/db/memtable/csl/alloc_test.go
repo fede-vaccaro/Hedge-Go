@@ -2,10 +2,6 @@ package csl
 
 import "sync"
 
-// testAllocator stands in for the memtable's arena, which lives in the package
-// that imports this one and so cannot be reached from here. It is deliberately
-// dumb: the list's behaviour is what these tests are about, and the arena has
-// benchmarks and tests of its own.
 type testAllocator struct {
 	mu     sync.Mutex
 	chunks [][]byte

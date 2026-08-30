@@ -12,7 +12,6 @@ type benchCase struct {
 	valueLen int
 }
 
-// key24/value100 are the sizes the C++ benchtool runs with
 var benchCases = []benchCase{
 	{16, 16},
 	{24, 100},
@@ -23,7 +22,6 @@ func (c benchCase) String() string {
 	return fmt.Sprintf("key%d_value%d", c.keyLen, c.valueLen)
 }
 
-// The log is recycled at this size instead of growing until the disk fills up
 const benchFileSizeCap = 64 << 20
 
 func reportEntryRate(b *testing.B, entries int, entryBytes int) {
@@ -82,8 +80,6 @@ func BenchmarkWALAppend(b *testing.B) {
 	}
 }
 
-// BenchmarkWALSerialize isolates serializing an entry from the write syscall,
-// so a regression can be pinned on one or the other
 func BenchmarkWALSerialize(b *testing.B) {
 	rng := newRNG()
 
@@ -113,10 +109,6 @@ func BenchmarkWALSerialize(b *testing.B) {
 	}
 }
 
-// BenchmarkWALAppendConcurrent is what the local index is for: n writer
-// goroutines over a WAL of n files, from a single uncontended writer up to one
-// per P. Do not reach for b.RunParallel here, it always spawns GOMAXPROCS
-// goroutines whatever n says
 func BenchmarkWALAppendConcurrent(b *testing.B) {
 	rng := newRNG()
 
@@ -127,14 +119,9 @@ func BenchmarkWALAppendConcurrent(b *testing.B) {
 
 	for nWriters := 1; nWriters <= runtime.GOMAXPROCS(0); nWriters++ {
 		b.Run(fmt.Sprintf("writers%d", nWriters), func(b *testing.B) {
-			// The hint is per file and the appends are spread over all of them:
-			// pre-allocating the whole run in each would price the writer
-			// count into the benchmark
 			sizeHint := min(int64(b.N)*int64(entryBytes), benchFileSizeCap) / int64(nWriters)
 			w := benchWAL(b, nWriters, sizeHint)
 
-			// Each writer recycles on its own count, so the benchmark stays off
-			// a shared counter it would otherwise be measuring
 			entriesPerReset := max(benchFileSizeCap/entryBytes/nWriters, 1)
 
 			var wg sync.WaitGroup
@@ -142,7 +129,6 @@ func BenchmarkWALAppendConcurrent(b *testing.B) {
 			b.ResetTimer()
 
 			for writer := range nWriters {
-				// The remainder goes to the first few, so exactly b.N happen
 				appends := b.N / nWriters
 				if writer < b.N%nWriters {
 					appends++
@@ -174,8 +160,6 @@ func BenchmarkWALAppendConcurrent(b *testing.B) {
 	}
 }
 
-// BenchmarkLocalIndex prices the hint itself: Append pays it on top of every
-// entry, so it has to stay far below the write it is steering
 func BenchmarkLocalIndex(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		b.ReportAllocs()

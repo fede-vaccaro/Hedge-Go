@@ -249,13 +249,12 @@ func TestResetReusesEncoder(t *testing.T) {
 	}
 }
 
-// Mirrors the C++ BlockTestBasic.TestPushOne
 func TestPushOne(t *testing.T) {
 	cfg := DefaultBlockCfg()
 	e := NewEncoder(cfg)
 
-	key := []byte("afaf-afaf-afaf-afaf")      // 19 bytes
-	value := generateRandValue(newRNG(), 300) // 300 bytes
+	key := []byte("afaf-afaf-afaf-afaf")
+	value := generateRandValue(newRNG(), 300)
 
 	if err := e.Push(key, value); err != nil {
 		t.Fatalf("Push: %v", err)
@@ -280,13 +279,12 @@ func TestPushOne(t *testing.T) {
 	}
 }
 
-// Mirrors the C++ BlockTestBasic.TestPushTwo_DeltaKey
 func TestPushTwoDeltaKey(t *testing.T) {
 	cfg := DefaultBlockCfg()
 	rng := newRNG()
 
 	key0 := []byte("afaf-afaf-afaf-afaf00000000000000000000000")
-	key1 := []byte("afaf-ffff-ffff-ffff-ffff") // shares "afaf-" with key0
+	key1 := []byte("afaf-ffff-ffff-ffff-ffff")
 	value0 := generateRandValue(rng, 300)
 	value1 := generateRandValue(rng, 32)
 
@@ -313,14 +311,13 @@ func TestPushTwoDeltaKey(t *testing.T) {
 	}
 }
 
-// Mirrors the C++ BlockTestBasic.TestPushThree_TwoDeltaKey
 func TestPushThreeTwoDeltaKeys(t *testing.T) {
 	cfg := DefaultBlockCfg()
 	rng := newRNG()
 
-	key0 := []byte("afaf-afaf-afaf-afaf")      // 19 bytes
-	key1 := []byte("afaf-ffff-ffff-ffff-ffff") // shares "afaf-" with key0
-	key2 := []byte("afff-ffff-ffff-ffff-ffff") // shares "af" with key1
+	key0 := []byte("afaf-afaf-afaf-afaf")
+	key1 := []byte("afaf-ffff-ffff-ffff-ffff")
+	key2 := []byte("afff-ffff-ffff-ffff-ffff")
 	value0 := generateRandValue(rng, 300)
 	value1 := generateRandValue(rng, 32)
 	value2 := generateRandValue(rng, 128)
@@ -378,7 +375,7 @@ func TestDecoderDetectsCorruption(t *testing.T) {
 	key, value := []byte("afaf-afaf"), []byte("some value")
 
 	block := slices.Clone(encodeBlock(t, cfg, [][]byte{key}, [][]byte{value}))
-	block[3] ^= 0xFF // Corrupt a byte of the key
+	block[3] ^= 0xFF
 
 	d := NewBlockDecoder(cfg, block)
 	if _, err := d.Find(key); !errors.Is(err, ErrChecksumInvalid) {
@@ -510,7 +507,6 @@ func (d dataDistribution) generateKeys(rng *rand.Rand, n int) [][]byte {
 	return slices.CompactFunc(keys, bytes.Equal)
 }
 
-// Mirrors the C++ BlockTestRandom.TestPushUntilBufferFull
 func TestRoundTripPushUntilBufferFull(t *testing.T) {
 	keyLengths := []numericRange{{16, 32}, {8, 64}}
 	sharedPrefixes := []numericRange{{1, 6}, {0, 16}}
@@ -536,7 +532,7 @@ func TestRoundTripPushUntilBufferFull(t *testing.T) {
 func runRoundTrip(t *testing.T, dist dataDistribution) {
 	t.Helper()
 
-	const numKeyPairs = 1024 // More than one block can hold
+	const numKeyPairs = 1024
 
 	cfg := DefaultBlockCfg()
 	rng := newRNG()
@@ -547,7 +543,6 @@ func runRoundTrip(t *testing.T, dist dataDistribution) {
 		values[i] = generateRandValue(rng, dist.valueLength.sample(rng))
 	}
 
-	// 1. Push until full
 	e := NewEncoder(cfg)
 	inserted := 0
 	for i := range keys {
@@ -571,7 +566,6 @@ func runRoundTrip(t *testing.T, dist dataDistribution) {
 		t.Fatalf("block is %d bytes, want %d", len(block), cfg.BlockSize)
 	}
 
-	// 2. Read back the raw encoding
 	pos := 0
 	for i := range inserted {
 		if i%cfg.RestartGroupSize == 0 {
@@ -581,7 +575,6 @@ func runRoundTrip(t *testing.T, dist dataDistribution) {
 		pos = checkDeltaKey(t, block, pos, FindSharedPrefixLen(keys[i-1], keys[i]), keys[i], values[i])
 	}
 
-	// 3. Read back with the decoder
 	d := NewBlockDecoder(cfg, block)
 	gotKeys, gotValues := collectAll(t, d)
 
@@ -600,7 +593,6 @@ func runRoundTrip(t *testing.T, dist dataDistribution) {
 		t.Error("keys are not sorted in the block")
 	}
 
-	// 4. Point lookups
 	for i := range keys {
 		got, err := d.Find(keys[i])
 		if err != nil {

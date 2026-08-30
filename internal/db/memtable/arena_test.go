@@ -8,11 +8,8 @@ import (
 	"unsafe"
 )
 
-// testChunkSize is far below minChunkSize so a handful of hand-outs crosses a
-// chunk boundary: the growth path is what most of these tests are about.
 const testChunkSize = 256
 
-// shardOffset is where buf starts inside shard s's current chunk.
 func shardOffset(t *testing.T, s *arenaShard, buf []byte) int {
 	t.Helper()
 
@@ -32,7 +29,6 @@ func shardOffset(t *testing.T, s *arenaShard, buf []byte) int {
 	return off
 }
 
-// chunkCount is how many chunks a shard has taken.
 func chunkCount(s *arenaShard) int {
 	var n int
 	for c := s.cur.Load(); c != nil; c = c.prev {
@@ -41,8 +37,6 @@ func chunkCount(s *arenaShard) int {
 	return n
 }
 
-// newUnstripedArena is the single-shard arena the small tests want: no local
-// index in play, so hand-outs are contiguous and the assertions can be exact.
 func newUnstripedArena(t *testing.T, chunk int64) *arena {
 	t.Helper()
 
@@ -80,7 +74,6 @@ func TestArenaAllocDistinct(t *testing.T) {
 		regions = append(regions, buf)
 	}
 
-	// Writing one region must not disturb any other.
 	for i, buf := range regions {
 		for j := range buf {
 			buf[j] = byte(i + 1)
@@ -96,15 +89,12 @@ func TestArenaAllocDistinct(t *testing.T) {
 	}
 }
 
-// TestArenaGrowsChunks: a shard that fills up takes another chunk instead of
-// reporting the arena full, and its earlier hand-outs keep working.
 func TestArenaGrowsChunks(t *testing.T) {
 	a := newUnstripedArena(t, testChunkSize)
 
 	const n = 64
 	perChunk := testChunkSize / n
 
-	// Exactly one chunk's worth, so the next alloc has to grow.
 	var first [][]byte
 	for range perChunk {
 		buf := a.Alloc(n)
@@ -132,7 +122,6 @@ func TestArenaGrowsChunks(t *testing.T) {
 		t.Errorf("the first hand-out of a fresh chunk landed at %d, want 0", got)
 	}
 
-	// Writing the new chunk must not touch what the old one handed out.
 	for i := range buf {
 		buf[i] = 0xBB
 	}
@@ -146,8 +135,6 @@ func TestArenaGrowsChunks(t *testing.T) {
 	}
 }
 
-// TestArenaOversizedEntry: an entry too big for a whole chunk gets one of its
-// own. Defensive — entries stop at ~64 KiB and a chunk starts at minChunkSize.
 func TestArenaOversizedEntry(t *testing.T) {
 	a := newUnstripedArena(t, testChunkSize)
 
@@ -171,7 +158,6 @@ func TestArenaOversizedEntry(t *testing.T) {
 	}
 }
 
-// TestArenaClose: the memory comes back, once.
 func TestArenaClose(t *testing.T) {
 	a := newArena(testChunkSize, 1)
 
@@ -188,8 +174,6 @@ func TestArenaClose(t *testing.T) {
 		t.Errorf("reserved = %d after close(), want 0: a chunk was not freed", got)
 	}
 
-	// Allocating from freed memory is a bug in the caller, not a value the
-	// arena can return.
 	func() {
 		defer func() {
 			if recover() == nil {
@@ -232,7 +216,6 @@ func TestDefaultChunkSize(t *testing.T) {
 	if DefaultChunkSize%cacheLineSize != 0 {
 		t.Errorf("DefaultChunkSize = %d, not a whole number of cache lines", int64(DefaultChunkSize))
 	}
-	// A chunk has to clear one maximal entry without growing.
 	if DefaultChunkSize <= 1<<16+256 {
 		t.Errorf("DefaultChunkSize = %d, too small for one entry", int64(DefaultChunkSize))
 	}
@@ -255,8 +238,6 @@ func TestArenaShardsAreDisjoint(t *testing.T) {
 		t.Errorf("reserved = %d on a fresh arena, want 0", got)
 	}
 
-	// grow rather than Alloc, so this reaches every shard rather than
-	// whichever one the local index picks.
 	for i, s := range a.shards {
 		buf := a.grow(s, testChunkSize)
 		for j := range buf {
@@ -281,9 +262,6 @@ func TestArenaShardsAreDisjoint(t *testing.T) {
 	}
 }
 
-// TestArenaConcurrentAlloc: every goroutine fills what it was given with its
-// own byte, and once they are done no region may hold anyone else's. The chunks
-// are small enough that the writers spend the test crossing chunk boundaries.
 func TestArenaConcurrentAlloc(t *testing.T) {
 	const (
 		allocsPerThread = 2000
@@ -315,8 +293,6 @@ func TestArenaConcurrentAlloc(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Checked only after every writer is done, so a clobbered region shows
-	// up.
 	for id, mine := range handedOut {
 		for n, buf := range mine {
 			for i, b := range buf {
@@ -333,15 +309,11 @@ func TestArenaConcurrentAlloc(t *testing.T) {
 	}
 }
 
-// TestArenaRealisticChunks is the growth path at the scale it runs at in
-// production: chunks of tens to hundreds of kilobytes rather than the 256-byte
-// ones the unit tests use, every shard in play, and enough entry-sized hand-outs
-// that each arena works its way through several chunks.
 func TestArenaRealisticChunks(t *testing.T) {
 	const (
 		entrySize   = benchKeyLen + entryOverhead + benchValueLen
-		wantChunks  = 6 // at least this many chunks over the whole arena
-		minPerChunk = 4 // sanity: a chunk holds many entries at these sizes
+		wantChunks  = 6
+		minPerChunk = 4
 	)
 
 	for _, chunk := range []int64{64 << 10, 128 << 10, 256 << 10} {
@@ -353,9 +325,6 @@ func TestArenaRealisticChunks(t *testing.T) {
 				t.Fatalf("a chunk of %d holds only %d entries", chunk, chunk/entrySize)
 			}
 
-			// Sized off the chunk, not the shard count, so every
-			// case crosses the same number of boundaries however
-			// many shards this machine has.
 			numThreads := runtime.GOMAXPROCS(0)
 			total := int(wantChunks * chunk / entrySize)
 			perThread := total/numThreads + 1
@@ -392,7 +361,6 @@ func TestArenaRealisticChunks(t *testing.T) {
 				}
 			}
 
-			// The counter and the lists have to tell the same story.
 			var (
 				chunks int
 				mapped int64
@@ -422,8 +390,6 @@ func TestArenaRealisticChunks(t *testing.T) {
 	}
 }
 
-// TestArenaStripesAcrossShards: the local index spreads writers over the
-// shards rather than piling them onto shard 0.
 func TestArenaStripesAcrossShards(t *testing.T) {
 	numThreads := runtime.GOMAXPROCS(0)
 	if numThreads < 2 {

@@ -6,9 +6,6 @@ import (
 	"testing"
 )
 
-// pinLocalIndexPool makes the index deterministic for one test: one P means
-// every Get and Put hits the same pool shard, and no GC means nothing empties
-// the pool in between. Neither holds in production, hence the hint
 func pinLocalIndexPool(t *testing.T) {
 	t.Helper()
 
@@ -20,8 +17,6 @@ func pinLocalIndexPool(t *testing.T) {
 	})
 }
 
-// drainLocalIndexPool consumes every index the pool can reach. An empty pool
-// mints an unassigned one, which is the loop's stop condition
 func drainLocalIndexPool() {
 	for *indexPool.Get().(*int64) != unassignedIndex {
 	}
@@ -55,7 +50,6 @@ func TestLocalIndexSurvivesAnEmptiedPool(t *testing.T) {
 	idx := acquireLocalIndex()
 	releaseLocalIndex(idx)
 
-	// The affinity is lost, but nothing may carry the unassigned marker out
 	debug.SetGCPercent(100)
 	runtime.GC()
 

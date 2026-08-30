@@ -11,8 +11,6 @@ import (
 	"testing"
 )
 
-// kindTest stands in for the memtable's value-type tag, which the list only
-// stores.
 const kindTest = byte(1)
 
 func newTestList() *ConcurrentSkiplist { return NewConcurrentSkipList(0.5, &testAllocator{}) }
@@ -63,10 +61,6 @@ func TestAddAndSeek(t *testing.T) {
 	}
 }
 
-// TestVersionOrder pins memtable_cmp: user keys ascending, versions of one key
-// newest first. The prefix cases are the ones a "user key || ^seq" byte
-// encoding would get wrong — "a" has to sort before every key it prefixes, no
-// matter what its seqNr is.
 func TestVersionOrder(t *testing.T) {
 	in := []entry{
 		{"a\x01", 9, "a1-9"},
@@ -96,7 +90,6 @@ func TestVersionOrder(t *testing.T) {
 		t.Errorf("iteration gave\n%v\nwant\n%v", got, want)
 	}
 
-	// The newest version of a key is what a seek to MaxUint64 lands on.
 	for _, tc := range []struct{ key, value string }{
 		{"a", "a-300"},
 		{"a\x00b", "a0b-3"},
@@ -148,10 +141,6 @@ func testKey(i int) []byte {
 	return k
 }
 
-// TestConcurrentAddSurvivesGC is the check on node.go's reachability argument:
-// nodes live in memory the collector does not scan, so if anything but the
-// allocator were holding them up, dropping the caller's buffers and forcing a
-// few collections would lose them.
 func TestConcurrentAddSurvivesGC(t *testing.T) {
 	const perThread = 5000
 

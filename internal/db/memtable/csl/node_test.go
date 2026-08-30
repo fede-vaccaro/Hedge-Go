@@ -53,7 +53,6 @@ func TestNodeRoundTrip(t *testing.T) {
 				}
 			}
 
-			// The node copies, so the caller's buffers are its own.
 			key := bytes.Clone(tc.key)
 			for i := range tc.key {
 				tc.key[i] = 0
@@ -65,9 +64,6 @@ func TestNodeRoundTrip(t *testing.T) {
 	}
 }
 
-// TestNodeAlignment: the arena hands out contiguous, unaligned regions, so
-// nothing but newNode's own rounding keeps a node 8-aligned — which it has to
-// be for its atomics.
 func TestNodeAlignment(t *testing.T) {
 	a := &testAllocator{}
 

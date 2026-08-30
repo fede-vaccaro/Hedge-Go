@@ -10,11 +10,6 @@ import (
 	"testing"
 )
 
-// key24/value100 are the sizes the C++ benchtool runs with, and the sizes the
-// WAL benchmarks already use.
-// benchSizes brackets the point where the list stops fitting in cache: at
-// 500 000 entries it is a level deeper and a hop is a miss rather than a hit,
-// which is where an inlined key is supposed to pay.
 var benchSizes = []int{250_000, 500_000}
 
 const (
@@ -23,9 +18,6 @@ const (
 	benchValueLen = 100
 )
 
-// benchKeys pre-materialises the keys before the timer starts. The multiply is
-// Fibonacci hashing: it scatters sequential i over the key space, so a fill is
-// not an in-order append down the bottom layer.
 func benchKeys(count int) [][]byte {
 	ks := make([][]byte, count)
 	for i := range ks {
@@ -37,8 +29,6 @@ func benchKeys(count int) [][]byte {
 	return ks
 }
 
-// benchMissingKeys are keys shaped like benchKeys' but absent from it, so a
-// lookup pays for a full descent and then misses.
 func benchMissingKeys(count int) [][]byte {
 	ks := make([][]byte, count)
 	for i := range ks {
@@ -51,8 +41,6 @@ func benchMissingKeys(count int) [][]byte {
 	return ks
 }
 
-// threadCounts returns the goroutine counts to sweep: powers of two up to
-// GOMAXPROCS, so the sub-benchmark names show how throughput scales.
 func threadCounts() []int {
 	var (
 		counts []int
@@ -76,14 +64,10 @@ func newBenchMemtable(b *testing.B) *Memtable {
 	if err != nil {
 		b.Fatalf("New: %v", err)
 	}
-	// The arena is C memory: without this the binary holds every memtable
-	// it builds until the process exits.
 	b.Cleanup(m.Close)
 	return m
 }
 
-// fill puts ks[start::stride] into m, so callers can split one key set across
-// goroutines without handing each a contiguous run.
 func fill(b *testing.B, m *Memtable, ks [][]byte, value []byte, start, stride int) {
 	b.Helper()
 
@@ -94,17 +78,12 @@ func fill(b *testing.B, m *Memtable, ks [][]byte, value []byte, start, stride in
 	}
 }
 
-// reportKeys is the throughput metric the block benchmarks already report.
 func reportKeys(b *testing.B, perOp int) {
 	b.ReportMetric(float64(perOp)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
 }
 
-// benchFilled builds one read-only memtable of benchN entries, shared by every
-// read benchmark. Never closed: the read benchmarks borrow its keys and values.
 var benchFilled = sync.OnceValues(func() (*Memtable, [][]byte) { return filledOfSize(benchN) })
 
-// filledOfSize is benchFilled at an arbitrary size, memoised per size so the
-// concurrent read sweep builds each list once.
 func filledOfSize(size int) (*Memtable, [][]byte) {
 	filledMu.Lock()
 	defer filledMu.Unlock()
@@ -146,9 +125,6 @@ func BenchmarkPut(b *testing.B) {
 	ks := benchKeys(benchN)
 	value := make([]byte, benchValueLen)
 
-	// The arena's point is that the entry bytes stop being 500k separate
-	// heap objects, so collections are the number worth watching alongside
-	// allocs/op.
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
@@ -255,9 +231,6 @@ func BenchmarkConcurrentGet(b *testing.B) {
 	}
 }
 
-// BenchmarkGetMissing is the cost of a lookup that descends the whole list and
-// then finds a neighbouring key instead of the one asked for — the case an SST
-// read pays before it goes to the next level.
 func BenchmarkGetMissing(b *testing.B) {
 	m, _ := benchFilled()
 	missing := benchMissingKeys(benchN)
@@ -277,9 +250,6 @@ func BenchmarkGetMissing(b *testing.B) {
 	reportKeys(b, benchN)
 }
 
-// BenchmarkGetVersioned is what the versioned layout costs a point lookup as
-// one user key piles up versions. Entry count is held at benchN across the
-// cases, so only the shape of the list changes.
 func BenchmarkGetVersioned(b *testing.B) {
 	value := make([]byte, benchValueLen)
 
@@ -316,15 +286,11 @@ func BenchmarkGetVersioned(b *testing.B) {
 	}
 }
 
-// BenchmarkMixed is the steady state of a live memtable: mostly reads against
-// a background of writes, all on the same list.
 func BenchmarkMixed(b *testing.B) {
 	const writePercent = 10
 
 	m, ks := benchFilled()
 
-	// Writes go in above every seqNr the shared memtable was filled with, so
-	// they can never collide with it or with each other.
 	seqNr := atomic.Uint64{}
 	seqNr.Store(benchN)
 
@@ -357,7 +323,6 @@ func BenchmarkMixed(b *testing.B) {
 	reportKeys(b, 1)
 }
 
-// BenchmarkIterate is the ordered sweep a flush drives over every entry.
 func BenchmarkIterate(b *testing.B) {
 	m, _ := benchFilled()
 
@@ -379,10 +344,6 @@ func BenchmarkIterate(b *testing.B) {
 	reportKeys(b, benchN)
 }
 
-// BenchmarkIterateNewestOnly is the pass the SST writer actually runs: the
-// same sweep, keeping the first occurrence of each user key and dropping the
-// older versions, as _write_index does at
-// ../HedgeDB/src/db/index_ops.cc:196.
 func BenchmarkIterateNewestOnly(b *testing.B) {
 	const versions = 4
 
