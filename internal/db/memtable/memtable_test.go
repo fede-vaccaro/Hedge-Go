@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"hedgedb/go/internal/db/keys"
+	"hedgedb/go/internal/db/memtable/cslbench"
 )
 
 func newTestMemtable(t *testing.T, budget int64) *Memtable {
@@ -463,12 +464,11 @@ func TestDuplicateSeqNr(t *testing.T) {
 		t.Errorf("Len() = %d after a rejected Put, want %d", got, lenBefore)
 	}
 
-	// A bump pointer cannot give space back, so the rejected entry leaks
-	// what it had already taken from the arena. That is the documented
-	// price of reusing a seqNr.
-	leaked := int64(len(key) + entryOverhead + len(rejected))
-	if got, want := m.Size(), sizeBefore+leaked; got != want {
-		t.Errorf("Size() = %d after a rejected Put, want %d: its arena bytes leak", got, want)
+	// The list finds the duplicate before it builds anything, so a
+	// rejected Put costs the arena nothing.
+	if got := m.Size(); got != sizeBefore {
+		t.Errorf("Size() = %d after a rejected Put, want %d: it allocated for an entry it did not store",
+			got, sizeBefore)
 	}
 
 	// The rejected write left the older version alone.
@@ -535,25 +535,43 @@ func TestNewRejectsBadConfig(t *testing.T) {
 	}
 }
 
+// TestSizeAccounting brackets what an entry costs. It is a range rather than a
+// number because the list allocates the node, and a node carries a tower of a
+// random height: the floor is the payload with a one-level node around it, the
+// ceiling is cslbench.EntrySize, which assumes the tallest tower there is.
 func TestSizeAccounting(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
-	var want int64
+	var (
+		floor   int64
+		ceiling int64
+	)
+	charge := func(keyLen, valueLen int) {
+		floor += int64(align8(oneLevelNodeSize+keyLen) + align8(valueLen+entryOverhead))
+		ceiling += int64(cslbench.EntrySize(keyLen, valueLen))
+	}
+
 	for i := range 100 {
 		key, value := testKey(i), testValue(i)
 		mustPut(t, m, key, value, uint64(i), KindValue)
-		want += int64(len(key) + len(value) + entryOverhead)
+		charge(len(key), len(value))
 	}
 
 	// A tombstone is charged for its key and the tag byte alone.
 	key := testKey(1000)
 	mustPut(t, m, key, nil, 1000, KindTombstone)
-	want += int64(len(key) + entryOverhead)
+	charge(len(key), 0)
 
-	if got := m.Size(); got != want {
-		t.Errorf("Size() = %d, want %d", got, want)
+	if got := m.Size(); got < floor || got > ceiling {
+		t.Errorf("Size() = %d, want between %d and %d", got, floor, ceiling)
 	}
 }
+
+// oneLevelNodeSize is a node header plus a single next pointer: what an entry
+// costs before its tower grows.
+const oneLevelNodeSize = 48
+
+func align8(n int) int { return (n + 7) &^ 7 }
 
 // TestConcurrentPutThenIterate is the reason this package is worth running
 // under -race: concurrent writers on one memtable, then one ordered sweep.

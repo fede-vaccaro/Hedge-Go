@@ -56,18 +56,13 @@ const DefaultMemoryBudget = 32 << 20
 // more layer half the time, giving the usual log2(n) expected search.
 const defaultP = 1 / math.E
 
-// entryOverhead is the value-type tag byte stored between the key and the
+// entryOverhead is the value-type tag byte the list writes in front of every
 // value, the +1 of ../HedgeDB/src/db/memtable.cc:243. It is really written, not
-// just charged: buf[len(key):] is then the tagged value span that put_async
-// hands to the WAL at ../HedgeDB/src/db/memtable.cc:252.
+// just charged: the tagged span is what put_async hands to the WAL at
+// ../HedgeDB/src/db/memtable.cc:252.
 const entryOverhead = 1
 
 var (
-	// ErrOutOfMemory says the C allocator could not give the arena another
-	// chunk. It is the only capacity failure: the arena grows on demand, so
-	// a full memtable is a number, not an error.
-	ErrOutOfMemory = errors.New("arena could not allocate")
-
 	// ErrClosed says the memtable has been closed and its arena freed.
 	ErrClosed = errors.New("memtable is closed")
 
@@ -100,8 +95,9 @@ func DefaultConfig() Config {
 }
 
 type Memtable struct {
-	list  *cslbench.MemList
+	list  *cslbench.ConcurrentSkiplist
 	arena *arena
+	alloc *arenaAllocator
 	cfg   Config
 	// count is the one line every Put still shares. Sharding it like the
 	// arena's counters would mean Len() had to sum the shards; do that only
@@ -121,11 +117,31 @@ func New(cfg Config) (*Memtable, error) {
 		return nil, ErrInvalidArenaShards
 	}
 
+	a := newArena(cfg.MemoryBudget, cfg.ArenaShards)
+	alloc := &arenaAllocator{a: a}
+
 	return &Memtable{
-		list:  cslbench.NewMemList(cfg.P),
-		arena: newArena(cfg.MemoryBudget, cfg.ArenaShards),
+		list:  cslbench.NewConcurrentSkipList(cfg.P, alloc),
+		arena: a,
+		alloc: alloc,
 		cfg:   cfg,
 	}, nil
+}
+
+// arenaAllocator is the arena as the skiplist sees it. The list allocates its
+// own nodes and values now, so this is also where the running total alloc
+// reports is caught on its way past — Put has nothing else cheap to hand back.
+// The store races with other writers on purpose: the total is batched anyway,
+// and it is the signal that decides when to seal, not an accounting record.
+type arenaAllocator struct {
+	a    *arena
+	used atomic.Int64
+}
+
+func (aa *arenaAllocator) Alloc(n int) []byte {
+	buf, used := aa.a.alloc(n)
+	aa.used.Store(used)
+	return buf
 }
 
 // Put stores one version of key and returns how many bytes the memtable holds:
@@ -137,6 +153,10 @@ func New(cfg Config) (*Memtable, error) {
 // The total is batched per shard, so it is a lower bound — it lags by at most
 // MemoryBudget/16 and can repeat or dip, making a seal late, never early. Size
 // is the exact one. It comes back on the error paths too.
+//
+// There is no out-of-memory error: the arena grows on demand, so a full
+// memtable is a number, and a C allocation that actually fails panics inside
+// the list, which has the entry half linked and its neighbours locked by then.
 //
 // seqNr comes from the caller and must be unique and monotonic; a repeat is
 // rejected with ErrDuplicateSeqNr and leaks the arena bytes it had taken, since
@@ -155,26 +175,15 @@ func (m *Memtable) Put(key, value []byte, seqNr uint64, kind Kind) (int64, error
 		return m.arena.used(), ErrClosed
 	}
 
-	// One hand-out per entry, laid out [ key | tag | value ]: the skiplist
-	// stores both spans by value inside the node.
-	buf, used := m.arena.alloc(len(key) + entryOverhead + len(value))
-	if buf == nil {
-		return used, ErrOutOfMemory
-	}
-
-	copy(buf, key)
-	buf[len(key)] = uint8(kind)
-	copy(buf[len(key)+entryOverhead:], value)
-
-	k := cslbench.MemKey{User: buf[:len(key):len(key)], Seq: seqNr}
-	v := cslbench.MemValue{Value: buf[len(key)+entryOverhead:], Tag: uint8(kind)}
-
-	if !m.list.Add(k, v) {
-		return used, ErrDuplicateSeqNr
+	// The list allocates as it inserts: the node, with the key inlined,
+	// and the value behind its tag byte in a hand-out of its own. Both are
+	// copied, so the caller keeps its buffers.
+	if !m.list.Add(key, seqNr, uint8(kind), value) {
+		return m.alloc.used.Load(), ErrDuplicateSeqNr
 	}
 
 	m.count.Add(1)
-	return used, nil
+	return m.alloc.used.Load(), nil
 }
 
 // Get returns the newest version of key. A tombstone counts as found — the
@@ -183,20 +192,16 @@ func (m *Memtable) Put(key, value []byte, seqNr uint64, kind Kind) (int64, error
 //
 // The returned value is borrowed from the memtable; clone it to keep it.
 func (m *Memtable) Get(key []byte) ([]byte, Kind, bool) {
-	it := m.list.SeekGE(cslbench.MemKey{User: key, Seq: math.MaxUint64})
-	if !it.Valid() {
+	it := m.list.SeekGE(key, math.MaxUint64)
+	if !it.Valid() || !bytes.Equal(it.Key(), key) {
 		return nil, 0, false
 	}
 
-	if !bytes.Equal(it.Key().User, key) {
-		return nil, 0, false
-	}
-
-	v := it.Value()
-	if Kind(v.Tag) == KindTombstone {
+	kind := Kind(it.Tag())
+	if kind == KindTombstone {
 		return nil, KindTombstone, true
 	}
-	return v.Value, Kind(v.Tag), true
+	return it.Value(), kind, true
 }
 
 // Size is the arena bytes handed out: key + tag + value over every version. It

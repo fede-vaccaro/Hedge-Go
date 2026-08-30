@@ -75,7 +75,7 @@ type arenaShard struct {
 }
 
 // arenaChunk is one C region and the offset into it. The header is Go memory —
-// it holds a Go pointer, which C memory may not — and prev links back to the
+// it holds a Go pointer, which C memory may usednot — and prev links back to the
 // chunk this one replaced.
 type arenaChunk struct {
 	off    atomic.Int64

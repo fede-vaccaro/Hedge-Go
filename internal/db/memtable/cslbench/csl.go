@@ -6,21 +6,6 @@ import (
 	"sync"
 )
 
-type Ordered[T any] interface {
-	Less(o T) bool
-	Eq(o T) bool
-}
-
-type KeyType int64
-
-func (v KeyType) Eq(o KeyType) bool {
-	return v == o
-}
-
-func (v KeyType) Less(o KeyType) bool {
-	return v < o
-}
-
 const (
 	maxLevel  = int32(24)
 	numLevels = maxLevel + 1
@@ -40,22 +25,31 @@ func randLevel(p float32) (level int32) {
 	}
 }
 
-type ConcurrentSkiplist[K Ordered[K], V any] struct {
-	head *Node[K, V]
-	tail *Node[K, V]
-	p    float32
+// ConcurrentSkiplist is a lock-free-read, lock-on-write skiplist of versioned
+// entries: the key is (user key ascending, seqNr descending), so every write of
+// a key is its own entry and the newest sorts first.
+//
+// Keys and values are copied into the allocator on the way in, and everything
+// the read path hands back borrows from it.
+type ConcurrentSkiplist struct {
+	head  *node
+	tail  *node
+	alloc Allocator
+	p     float32
 }
 
-func NewConcurrentSkipList[K Ordered[K], V any](p float32) *ConcurrentSkiplist[K, V] {
+func NewConcurrentSkipList(p float32, alloc Allocator) *ConcurrentSkiplist {
 	if p <= 0 || p > 1.0 {
 		panic("invalid p")
 	}
+	if alloc == nil {
+		panic("nil allocator")
+	}
 
-	var zero K
-	tail := NewNode[K, V](zero, int(maxLevel))
+	tail := newNode(alloc, nil, 0, 0, nil, int(maxLevel))
 	tail.setFullyLinked()
 
-	head := NewNode[K, V](zero, int(maxLevel))
+	head := newNode(alloc, nil, 0, 0, nil, int(maxLevel))
 	head.setFullyLinked()
 
 	lSentinelNexts := head.getNexts()
@@ -63,28 +57,30 @@ func NewConcurrentSkipList[K Ordered[K], V any](p float32) *ConcurrentSkiplist[K
 		lSentinelNexts[i].Store(tail)
 	}
 
-	return &ConcurrentSkiplist[K, V]{
-		head: head,
-		tail: tail,
-		p:    p,
+	return &ConcurrentSkiplist{
+		head:  head,
+		tail:  tail,
+		alloc: alloc,
+		p:     p,
 	}
 }
 
-func (s *ConcurrentSkiplist[K, V]) findNode(
-	v K,
-	preds *[numLevels]*Node[K, V],
-	succs *[numLevels]*Node[K, V]) int32 {
+func (s *ConcurrentSkiplist) findNode(
+	key []byte,
+	seq uint64,
+	preds *[numLevels]*node,
+	succs *[numLevels]*node) int32 {
 
 	var lFound int32 = -1
-	var pred *Node[K, V] = s.head
+	var pred *node = s.head
 
 	for layer := maxLevel; layer >= 0; layer-- {
-		var curr *Node[K, V] = pred.nextAt(layer)
-		for curr == s.head || (curr.Key.Less(v) && curr != s.tail) {
+		var curr *node = pred.nextAt(layer)
+		for curr == s.head || (curr != s.tail && curr.less(key, seq)) {
 			pred = curr
 			curr = pred.nextAt(layer)
 		}
-		if curr != s.head && curr != s.tail && lFound == -1 && v.Eq(curr.Key) {
+		if curr != s.head && curr != s.tail && lFound == -1 && curr.eq(key, seq) {
 			lFound = layer
 		}
 		preds[layer] = pred
@@ -99,16 +95,19 @@ func unlock(locks *[numLevels]*sync.Mutex, count int) {
 	}
 }
 
-func (s *ConcurrentSkiplist[K, V]) Add(k K, value V) bool {
+// Add stores one version of key, reporting false if (key, seq) was already
+// there. Both key and value are copied; tag is stored alongside the value and
+// means nothing here.
+func (s *ConcurrentSkiplist) Add(key []byte, seq uint64, tag byte, value []byte) bool {
 	var (
-		preds = [numLevels]*Node[K, V]{}
-		succs = [numLevels]*Node[K, V]{}
+		preds = [numLevels]*node{}
+		succs = [numLevels]*node{}
 	)
 
 	topLayer := randLevel(s.p)
 
 	for {
-		lFound := s.findNode(k, &preds, &succs)
+		lFound := s.findNode(key, seq, &preds, &succs)
 		if lFound != -1 {
 			nodeFound := succs[lFound]
 			nodeFlags := nodeFound.getFlags()
@@ -124,12 +123,12 @@ func (s *ConcurrentSkiplist[K, V]) Add(k K, value V) bool {
 		}
 
 		var (
-			pred        *Node[K, V] = nil
-			succ        *Node[K, V] = nil
-			prevPred    *Node[K, V] = nil
-			valid                   = true
-			locked                  = [numLevels]*sync.Mutex{}
-			countLocked             = 0
+			pred        *node = nil
+			succ        *node = nil
+			prevPred    *node = nil
+			valid             = true
+			locked            = [numLevels]*sync.Mutex{}
+			countLocked       = 0
 		)
 
 		for layer := int32(0); valid && (layer <= topLayer); layer++ {
@@ -149,8 +148,7 @@ func (s *ConcurrentSkiplist[K, V]) Add(k K, value V) bool {
 			continue
 		}
 
-		newNode := NewNode[K, V](k, int(topLayer))
-		newNode.Value = value
+		newNode := newNode(s.alloc, key, seq, tag, value, int(topLayer))
 
 		for layer := int32(0); layer <= topLayer; layer++ {
 			newNode.nextPtrAt(layer).Store(succs[layer])
@@ -163,17 +161,17 @@ func (s *ConcurrentSkiplist[K, V]) Add(k K, value V) bool {
 	}
 }
 
-func (s *ConcurrentSkiplist[K, V]) Remove(v K) bool {
+func (s *ConcurrentSkiplist) Remove(key []byte, seq uint64) bool {
 	var (
-		nodeToDelete *Node[K, V] = nil
-		isMarked                 = false
-		topLayer     int32       = -1
-		preds                    = [numLevels]*Node[K, V]{}
-		succs                    = [numLevels]*Node[K, V]{}
+		nodeToDelete *node = nil
+		isMarked           = false
+		topLayer     int32 = -1
+		preds              = [numLevels]*node{}
+		succs              = [numLevels]*node{}
 	)
 
 	for {
-		lFound := s.findNode(v, &preds, &succs)
+		lFound := s.findNode(key, seq, &preds, &succs)
 		if !isMarked && (lFound == -1 || !succs[lFound].okToDelete(lFound)) {
 			return false
 		}
@@ -193,12 +191,12 @@ func (s *ConcurrentSkiplist[K, V]) Remove(v K) bool {
 		}
 
 		var (
-			pred        *Node[K, V] = nil
-			succ        *Node[K, V] = nil
-			prevPred    *Node[K, V] = nil
-			valid                   = true
-			locked                  = [numLevels]*sync.Mutex{}
-			countLocked             = 0
+			pred        *node = nil
+			succ        *node = nil
+			prevPred    *node = nil
+			valid             = true
+			locked            = [numLevels]*sync.Mutex{}
+			countLocked       = 0
 		)
 
 		for layer := int32(0); valid && (layer <= topLayer); layer++ {
@@ -229,25 +227,27 @@ func (s *ConcurrentSkiplist[K, V]) Remove(v K) bool {
 	}
 }
 
-func (s *ConcurrentSkiplist[K, V]) Get(v K) (V, bool) {
+// Get returns the tag and value stored at exactly (key, seq), borrowed from
+// the allocator. Looking up the newest version of a key is a SeekGE with
+// seq = math.MaxUint64.
+func (s *ConcurrentSkiplist) Get(key []byte, seq uint64) (byte, []byte, bool) {
 	var (
-		zero  V
-		preds = [numLevels]*Node[K, V]{}
-		succs = [numLevels]*Node[K, V]{}
+		preds = [numLevels]*node{}
+		succs = [numLevels]*node{}
 	)
 
-	lFound := s.findNode(v, &preds, &succs)
+	lFound := s.findNode(key, seq, &preds, &succs)
 	if lFound == -1 {
-		return zero, false
+		return 0, nil, false
 	}
 
-	node := succs[lFound]
-	flags := node.getFlags()
+	n := succs[lFound]
+	flags := n.getFlags()
 
 	found := ((flags & flagFullyLinked) > 0) && ((flags & flagMarked) == 0)
 	if !found {
-		return zero, false
+		return 0, nil, false
 	}
 
-	return node.Value, true
+	return n.Tag(), n.Value(), true
 }

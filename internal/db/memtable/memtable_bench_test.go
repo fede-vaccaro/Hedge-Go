@@ -12,6 +12,11 @@ import (
 
 // key24/value100 are the sizes the C++ benchtool runs with, and the sizes
 // cslbench/compare_test.go and the WAL benchmarks already use.
+// benchSizes brackets the point where the list stops fitting in cache: at
+// 500 000 entries it is a level deeper and a hop is a miss rather than a hit,
+// which is where an inlined key is supposed to pay.
+var benchSizes = []int{250_000, 500_000}
+
 const (
 	benchN        = 250_000
 	benchKeyLen   = 24
@@ -105,7 +110,18 @@ func reportKeys(b *testing.B, perOp int) {
 
 // benchFilled builds one read-only memtable of benchN entries, shared by every
 // read benchmark. Never closed: the read benchmarks borrow its keys and values.
-var benchFilled = sync.OnceValues(func() (*Memtable, [][]byte) {
+var benchFilled = sync.OnceValues(func() (*Memtable, [][]byte) { return filledOfSize(benchN) })
+
+// filledOfSize is benchFilled at an arbitrary size, memoised per size so the
+// concurrent read sweep builds each list once.
+func filledOfSize(size int) (*Memtable, [][]byte) {
+	filledMu.Lock()
+	defer filledMu.Unlock()
+
+	if f, ok := filled[size]; ok {
+		return f.m, f.ks
+	}
+
 	cfg := DefaultConfig()
 	cfg.MemoryBudget = benchBudget
 
@@ -114,15 +130,27 @@ var benchFilled = sync.OnceValues(func() (*Memtable, [][]byte) {
 		panic(err)
 	}
 
-	ks := benchKeys(benchN)
+	ks := benchKeys(size)
 	value := make([]byte, benchValueLen)
 	for i, k := range ks {
 		if _, err := m.Put(k, value, uint64(i), KindValue); err != nil {
 			panic(err)
 		}
 	}
+
+	filled[size] = filledMemtable{m: m, ks: ks}
 	return m, ks
-})
+}
+
+type filledMemtable struct {
+	m  *Memtable
+	ks [][]byte
+}
+
+var (
+	filledMu sync.Mutex
+	filled   = map[int]filledMemtable{}
+)
 
 func BenchmarkPut(b *testing.B) {
 	ks := benchKeys(benchN)
@@ -153,33 +181,36 @@ func BenchmarkPut(b *testing.B) {
 }
 
 func BenchmarkConcurrentPut(b *testing.B) {
-	ks := benchKeys(benchN)
 	value := make([]byte, benchValueLen)
 
-	for _, numThreads := range threadCounts() {
-		b.Run(fmt.Sprintf("threads=%d", numThreads), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
+	for _, size := range benchSizes {
+		ks := benchKeys(size)
 
-			for range b.N {
-				b.StopTimer()
-				m := newBenchMemtable(b)
-				b.StartTimer()
+		for _, numThreads := range threadCounts() {
+			b.Run(fmt.Sprintf("items=%d/threads=%d", size, numThreads), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
 
-				var wg sync.WaitGroup
-				for start := range numThreads {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						fill(b, m, ks, value, start, numThreads)
-					}()
+				for range b.N {
+					b.StopTimer()
+					m := newBenchMemtable(b)
+					b.StartTimer()
+
+					var wg sync.WaitGroup
+					for start := range numThreads {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							fill(b, m, ks, value, start, numThreads)
+						}()
+					}
+					wg.Wait()
 				}
-				wg.Wait()
-			}
 
-			b.StopTimer()
-			reportKeys(b, benchN)
-		})
+				b.StopTimer()
+				reportKeys(b, size)
+			})
+		}
 	}
 }
 
@@ -202,33 +233,35 @@ func BenchmarkGet(b *testing.B) {
 }
 
 func BenchmarkConcurrentGet(b *testing.B) {
-	m, ks := benchFilled()
+	for _, size := range benchSizes {
+		m, ks := filledOfSize(size)
 
-	for _, numThreads := range threadCounts() {
-		b.Run(fmt.Sprintf("threads=%d", numThreads), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
+		for _, numThreads := range threadCounts() {
+			b.Run(fmt.Sprintf("items=%d/threads=%d", size, numThreads), func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
 
-			for range b.N {
-				var wg sync.WaitGroup
-				for start := range numThreads {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						for i := start; i < len(ks); i += numThreads {
-							if _, _, found := m.Get(ks[i]); !found {
-								b.Errorf("Get(key %d): not found", i)
-								return
+				for range b.N {
+					var wg sync.WaitGroup
+					for start := range numThreads {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							for i := start; i < len(ks); i += numThreads {
+								if _, _, found := m.Get(ks[i]); !found {
+									b.Errorf("Get(key %d): not found", i)
+									return
+								}
 							}
-						}
-					}()
+						}()
+					}
+					wg.Wait()
 				}
-				wg.Wait()
-			}
 
-			b.StopTimer()
-			reportKeys(b, benchN)
-		})
+				b.StopTimer()
+				reportKeys(b, size)
+			})
+		}
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 // the memtable. A cursor sees concurrent Puts, so take it after the memtable
 // has been sealed if a stable snapshot is what you want.
 type Iterator struct {
-	it cslbench.MemListIter
+	it cslbench.Iterator
 }
 
 // Iterator returns a cursor already positioned on the first entry, so the
@@ -33,7 +33,7 @@ func (m *Memtable) Iterator() Iterator {
 // Seeking with seqNr = math.MaxUint64 lands on the newest version of key, if
 // the key is present at all.
 func (m *Memtable) Seek(key []byte, seqNr uint64) Iterator {
-	return Iterator{it: m.list.SeekGE(cslbench.MemKey{User: key, Seq: seqNr})}
+	return Iterator{it: m.list.SeekGE(key, seqNr)}
 }
 
 // SeekToKey is Seek at the newest version of key.
@@ -52,14 +52,14 @@ func (i *Iterator) Next() bool {
 }
 
 // KeyRef is the user key under the cursor, borrowed from the memtable.
-func (i *Iterator) KeyRef() []byte { return i.it.Key().User }
+func (i *Iterator) KeyRef() []byte { return i.it.Key() }
 
 // SeqNr is the sequence number of the version under the cursor.
-func (i *Iterator) SeqNr() uint64 { return i.it.Key().Seq }
+func (i *Iterator) SeqNr() uint64 { return i.it.Seq() }
 
 // Kind says whether the entry under the cursor is a value or a tombstone.
-func (i *Iterator) Kind() Kind { return Kind(i.it.Value().Tag) }
+func (i *Iterator) Kind() Kind { return Kind(i.it.Tag()) }
 
 // ValueRef is the value under the cursor, borrowed from the memtable. It is
 // empty for a tombstone.
-func (i *Iterator) ValueRef() []byte { return i.it.Value().Value }
+func (i *Iterator) ValueRef() []byte { return i.it.Value() }
