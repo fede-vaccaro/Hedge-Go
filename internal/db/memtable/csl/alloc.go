@@ -1,4 +1,4 @@
-package cslbench
+package csl
 
 // Allocator is where a list gets every byte it uses: node headers, towers,
 // inlined keys and values. The memtable's arena is the one that matters; a list

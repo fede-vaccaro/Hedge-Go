@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// key24/value100 are the sizes the C++ benchtool runs with, and the sizes
-// cslbench/compare_test.go and the WAL benchmarks already use.
+// key24/value100 are the sizes the C++ benchtool runs with, and the sizes the
+// WAL benchmarks already use.
 // benchSizes brackets the point where the list stops fitting in cache: at
 // 500 000 entries it is a level deeper and a hop is a miss rather than a hit,
 // which is where an inlined key is supposed to pay.
@@ -23,16 +23,9 @@ const (
 	benchValueLen = 100
 )
 
-// benchBudget has room for benchN entries and change, so a run never straddles
-// the point where a real caller would seal the memtable and the numbers stay
-// comparable across benchmarks. The arena grows on demand, so the budget is no
-// longer memory reserved up front — it only sizes the chunks.
-const benchBudget = 128 << 20
-
 // benchKeys pre-materialises the keys before the timer starts. The multiply is
-// Fibonacci hashing, as in cslbench/compare_test.go: it scatters sequential i
-// over the key space, so a fill is not an in-order append down the bottom
-// layer.
+// Fibonacci hashing: it scatters sequential i over the key space, so a fill is
+// not an in-order append down the bottom layer.
 func benchKeys(count int) [][]byte {
 	ks := make([][]byte, count)
 	for i := range ks {
@@ -78,7 +71,6 @@ func newBenchMemtable(b *testing.B) *Memtable {
 	b.Helper()
 
 	cfg := DefaultConfig()
-	cfg.MemoryBudget = benchBudget
 
 	m, err := New(cfg)
 	if err != nil {
@@ -96,14 +88,13 @@ func fill(b *testing.B, m *Memtable, ks [][]byte, value []byte, start, stride in
 	b.Helper()
 
 	for i := start; i < len(ks); i += stride {
-		if _, err := m.Put(ks[i], value, uint64(i), KindValue); err != nil {
+		if err := m.Put(ks[i], value, uint64(i), KindValue); err != nil {
 			b.Fatalf("Put(key %d): %v", i, err)
 		}
 	}
 }
 
-// reportKeys is the throughput metric the block and cslbench benchmarks
-// already report.
+// reportKeys is the throughput metric the block benchmarks already report.
 func reportKeys(b *testing.B, perOp int) {
 	b.ReportMetric(float64(perOp)*float64(b.N)/b.Elapsed().Seconds(), "keys/s")
 }
@@ -123,7 +114,6 @@ func filledOfSize(size int) (*Memtable, [][]byte) {
 	}
 
 	cfg := DefaultConfig()
-	cfg.MemoryBudget = benchBudget
 
 	m, err := New(cfg)
 	if err != nil {
@@ -133,7 +123,7 @@ func filledOfSize(size int) (*Memtable, [][]byte) {
 	ks := benchKeys(size)
 	value := make([]byte, benchValueLen)
 	for i, k := range ks {
-		if _, err := m.Put(k, value, uint64(i), KindValue); err != nil {
+		if err := m.Put(k, value, uint64(i), KindValue); err != nil {
 			panic(err)
 		}
 	}
@@ -302,7 +292,7 @@ func BenchmarkGetVersioned(b *testing.B) {
 			seqNr := uint64(0)
 			for range versions {
 				for _, k := range ks {
-					if _, err := m.Put(k, value, seqNr, KindValue); err != nil {
+					if err := m.Put(k, value, seqNr, KindValue); err != nil {
 						b.Fatalf("Put: %v", err)
 					}
 					seqNr++
@@ -350,7 +340,7 @@ func BenchmarkMixed(b *testing.B) {
 		for pb.Next() {
 			k := ks[r.IntN(len(ks))]
 			if r.IntN(100) < writePercent {
-				if _, err := m.Put(k, value, seqNr.Add(1), KindValue); err != nil {
+				if err := m.Put(k, value, seqNr.Add(1), KindValue); err != nil {
 					b.Errorf("Put: %v", err)
 					return
 				}
@@ -404,7 +394,7 @@ func BenchmarkIterateNewestOnly(b *testing.B) {
 	seqNr := uint64(0)
 	for range versions {
 		for _, k := range ks {
-			if _, err := m.Put(k, value, seqNr, KindValue); err != nil {
+			if err := m.Put(k, value, seqNr, KindValue); err != nil {
 				b.Fatalf("Put: %v", err)
 			}
 			seqNr++

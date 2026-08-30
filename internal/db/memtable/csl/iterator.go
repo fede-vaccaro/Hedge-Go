@@ -1,4 +1,4 @@
-package cslbench
+package csl
 
 // Iterator is a forward cursor over the bottom layer of the list, which holds
 // every node in key order. It is the ordered scan a memtable flush needs;

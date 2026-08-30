@@ -12,15 +12,15 @@ import (
 	"testing"
 
 	"hedgedb/go/internal/db/keys"
-	"hedgedb/go/internal/db/memtable/cslbench"
 )
 
-func newTestMemtable(t *testing.T, budget int64) *Memtable {
+// newTestMemtable takes the chunk size; 0 leaves DefaultChunkSize.
+func newTestMemtable(t *testing.T, chunk int64) *Memtable {
 	t.Helper()
 
 	cfg := DefaultConfig()
-	if budget > 0 {
-		cfg.MemoryBudget = budget
+	if chunk > 0 {
+		cfg.ChunkSize = chunk
 	}
 
 	m, err := New(cfg)
@@ -33,8 +33,7 @@ func newTestMemtable(t *testing.T, budget int64) *Memtable {
 }
 
 // testKey spreads i over the key space with a Fibonacci-hashing multiply, the
-// same trick cslbench/compare_test.go uses, so insertion order is not sorted
-// order.
+// same trick the benchmarks use, so insertion order is not sorted order.
 func testKey(i int) []byte {
 	k := make([]byte, 16)
 	binary.BigEndian.PutUint64(k, uint64(i)*0x9E3779B97F4A7C15)
@@ -46,15 +45,12 @@ func testValue(i int) []byte {
 	return fmt.Appendf(nil, "value-%d", i)
 }
 
-// mustPut puts and returns the arena's running total.
-func mustPut(t *testing.T, m *Memtable, key, value []byte, seqNr uint64, kind Kind) int64 {
+func mustPut(t *testing.T, m *Memtable, key, value []byte, seqNr uint64, kind Kind) {
 	t.Helper()
 
-	used, err := m.Put(key, value, seqNr, kind)
-	if err != nil {
+	if err := m.Put(key, value, seqNr, kind); err != nil {
 		t.Fatalf("Put(%q, seq=%d): %v", key, seqNr, err)
 	}
-	return used
 }
 
 func TestPutGet(t *testing.T) {
@@ -347,59 +343,30 @@ func TestCallerBufferReuse(t *testing.T) {
 	}
 }
 
-// TestBudgetCrossing: crossing MemoryBudget is a number Put hands back, not an
-// error, and the memtable keeps working past it.
-func TestBudgetCrossing(t *testing.T) {
+// TestGrowsPastOneChunk: a chunk is a step, not a wall. The memtable keeps
+// taking writes long after the first one is full.
+func TestGrowsPastOneChunk(t *testing.T) {
 	// Room for a handful of entries, no more.
-	const budget = 1024
-	m := newTestMemtable(t, budget)
+	const chunk = 1024
+	m := newTestMemtable(t, chunk)
 
-	var (
-		crossedAt = -1
-		prev      int64
-	)
 	for i := range 200 {
-		used, err := m.Put(testKey(i), testValue(i), uint64(i), KindValue)
-		if err != nil {
-			t.Fatalf("Put(key %d) past the budget: %v, want it to keep going", i, err)
-		}
-		// Batched per shard, so it can repeat or dip when the goroutine
-		// moves shard — but never run ahead of what was handed out.
-		if used > m.Size() {
-			t.Fatalf("Put(key %d) reported %d bytes used, over the %d the arena has handed out",
-				i, used, m.Size())
-		}
-		prev = used
-
-		if crossedAt < 0 && used >= budget {
-			crossedAt = i
+		if err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
+			t.Fatalf("Put(key %d) past the first chunk: %v, want it to keep going", i, err)
 		}
 	}
 
-	// It lags by at most one unflushed quantum per shard.
-	if lag := m.Size() - prev; lag < 0 || lag > m.arena.usedSlack() {
-		t.Errorf("the last Put reported %d bytes used, %d off the %d handed out: more than the %d of slack",
-			prev, lag, m.Size(), m.arena.usedSlack())
-	}
-
-	if crossedAt < 0 {
-		t.Fatalf("200 entries never crossed the budget of %d, last total %d", budget, prev)
-	}
-	if crossedAt == 0 {
-		t.Fatal("the budget was crossed by the first entry: the test cannot tell before from after")
-	}
-
-	if got := m.Size(); got <= budget {
-		t.Errorf("Size() = %d, want more than the budget of %d", got, budget)
-	}
 	if got, want := m.Len(), int64(200); got != want {
 		t.Errorf("Len() = %d, want %d", got, want)
 	}
-	if got := m.Reserved(); got < m.Size() {
-		t.Errorf("Reserved() = %d, under the %d bytes handed out", got, m.Size())
+	if got := m.Size(); got <= chunk {
+		t.Errorf("Size() = %d, want more than the %d of one chunk", got, chunk)
+	}
+	if got := m.Size(); got%chunk != 0 {
+		t.Errorf("Size() = %d, not a whole number of %d-byte chunks", got, chunk)
 	}
 
-	// Everything is still there on both sides of the crossing.
+	// Everything is still there on both sides of the boundaries.
 	for i := range 200 {
 		if _, _, found := m.Get(testKey(i)); !found {
 			t.Fatalf("Get(key %d): not found", i)
@@ -425,25 +392,22 @@ func TestClose(t *testing.T) {
 	for i := range 100 {
 		mustPut(t, m, testKey(i), testValue(i), uint64(i), KindValue)
 	}
-	if m.Reserved() == 0 {
-		t.Fatal("Reserved() = 0 after 100 puts, want the chunks the arena took")
+	if m.Size() == 0 {
+		t.Fatal("Size() = 0 after 100 puts, want the chunks the arena took")
 	}
 
 	m.Close()
 
-	if got := m.Reserved(); got != 0 {
-		t.Errorf("Reserved() = %d after Close, want 0: the arena was not freed", got)
+	if got := m.Size(); got != 0 {
+		t.Errorf("Size() = %d after Close, want 0: the arena was not freed", got)
 	}
-	if m.Size() == 0 {
-		t.Error("Size() = 0 after Close, want what was handed out")
-	}
-	if _, err := m.Put([]byte("k"), []byte("v"), 1000, KindValue); !errors.Is(err, ErrClosed) {
+	if err := m.Put([]byte("k"), []byte("v"), 1000, KindValue); !errors.Is(err, ErrClosed) {
 		t.Errorf("Put after Close = %v, want ErrClosed", err)
 	}
 
 	m.Close()
-	if got := m.Reserved(); got != 0 {
-		t.Errorf("Reserved() = %d after a second Close, want 0", got)
+	if got := m.Size(); got != 0 {
+		t.Errorf("Size() = %d after a second Close, want 0", got)
 	}
 }
 
@@ -453,22 +417,15 @@ func TestDuplicateSeqNr(t *testing.T) {
 	key := []byte("the-key")
 	mustPut(t, m, key, []byte("first"), 1, KindValue)
 
-	sizeBefore, lenBefore := m.Size(), m.Len()
+	lenBefore := m.Len()
 
 	rejected := []byte("second")
-	if _, err := m.Put(key, rejected, 1, KindValue); !errors.Is(err, ErrDuplicateSeqNr) {
+	if err := m.Put(key, rejected, 1, KindValue); !errors.Is(err, ErrDuplicateSeqNr) {
 		t.Fatalf("Put with a reused seqNr returned %v, want ErrDuplicateSeqNr", err)
 	}
 
 	if got := m.Len(); got != lenBefore {
 		t.Errorf("Len() = %d after a rejected Put, want %d", got, lenBefore)
-	}
-
-	// The list finds the duplicate before it builds anything, so a
-	// rejected Put costs the arena nothing.
-	if got := m.Size(); got != sizeBefore {
-		t.Errorf("Size() = %d after a rejected Put, want %d: it allocated for an entry it did not store",
-			got, sizeBefore)
 	}
 
 	// The rejected write left the older version alone.
@@ -495,7 +452,7 @@ func TestInvalidKeyLen(t *testing.T) {
 		{"too long", bytes.Repeat([]byte("k"), keys.MaxKeyLen+1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := m.Put(tc.key, []byte("v"), 1, KindValue); !errors.Is(err, keys.ErrInvalidKeyLen) {
+			if err := m.Put(tc.key, []byte("v"), 1, KindValue); !errors.Is(err, keys.ErrInvalidKeyLen) {
 				t.Errorf("Put = %v, want keys.ErrInvalidKeyLen", err)
 			}
 		})
@@ -510,7 +467,7 @@ func TestInvalidKind(t *testing.T) {
 	m := newTestMemtable(t, 0)
 
 	for _, kind := range []Kind{0, 3, 255} {
-		if _, err := m.Put([]byte("k"), []byte("v"), 1, kind); !errors.Is(err, ErrInvalidKind) {
+		if err := m.Put([]byte("k"), []byte("v"), 1, kind); !errors.Is(err, ErrInvalidKind) {
 			t.Errorf("Put with kind %d = %v, want ErrInvalidKind", kind, err)
 		}
 	}
@@ -522,10 +479,10 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		cfg  Config
 		want error
 	}{
-		{"zero budget", Config{MemoryBudget: 0, P: 0.5}, ErrInvalidMemoryBudget},
-		{"negative budget", Config{MemoryBudget: -1, P: 0.5}, ErrInvalidMemoryBudget},
-		{"zero p", Config{MemoryBudget: 1 << 20, P: 0}, ErrInvalidP},
-		{"p above one", Config{MemoryBudget: 1 << 20, P: 1.5}, ErrInvalidP},
+		{"negative chunk size", Config{ChunkSize: -1, P: 0.5}, ErrInvalidChunkSize},
+		{"negative shards", Config{P: 0.5, ArenaShards: -1}, ErrInvalidArenaShards},
+		{"zero p", Config{ChunkSize: 1 << 20, P: 0}, ErrInvalidP},
+		{"p above one", Config{ChunkSize: 1 << 20, P: 1.5}, ErrInvalidP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := New(tc.cfg); !errors.Is(err, tc.want) {
@@ -534,44 +491,6 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		})
 	}
 }
-
-// TestSizeAccounting brackets what an entry costs. It is a range rather than a
-// number because the list allocates the node, and a node carries a tower of a
-// random height: the floor is the payload with a one-level node around it, the
-// ceiling is cslbench.EntrySize, which assumes the tallest tower there is.
-func TestSizeAccounting(t *testing.T) {
-	m := newTestMemtable(t, 0)
-
-	var (
-		floor   int64
-		ceiling int64
-	)
-	charge := func(keyLen, valueLen int) {
-		floor += int64(align8(oneLevelNodeSize+keyLen) + align8(valueLen+entryOverhead))
-		ceiling += int64(cslbench.EntrySize(keyLen, valueLen))
-	}
-
-	for i := range 100 {
-		key, value := testKey(i), testValue(i)
-		mustPut(t, m, key, value, uint64(i), KindValue)
-		charge(len(key), len(value))
-	}
-
-	// A tombstone is charged for its key and the tag byte alone.
-	key := testKey(1000)
-	mustPut(t, m, key, nil, 1000, KindTombstone)
-	charge(len(key), 0)
-
-	if got := m.Size(); got < floor || got > ceiling {
-		t.Errorf("Size() = %d, want between %d and %d", got, floor, ceiling)
-	}
-}
-
-// oneLevelNodeSize is a node header plus a single next pointer: what an entry
-// costs before its tower grows.
-const oneLevelNodeSize = 48
-
-func align8(n int) int { return (n + 7) &^ 7 }
 
 // TestConcurrentPutThenIterate is the reason this package is worth running
 // under -race: concurrent writers on one memtable, then one ordered sweep.
@@ -590,7 +509,7 @@ func TestConcurrentPutThenIterate(t *testing.T) {
 			// Strided, so the threads interleave across the key space
 			// instead of each owning a contiguous run.
 			for i := start; i < n; i += numThreads {
-				if _, err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
+				if err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
 					t.Errorf("Put(key %d): %v", i, err)
 					return
 				}
@@ -641,7 +560,7 @@ func TestConcurrentGetDuringPut(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := start; i < n; i += numThreads {
-				if _, err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
+				if err := m.Put(testKey(i), testValue(i), uint64(i), KindValue); err != nil {
 					t.Errorf("Put(key %d): %v", i, err)
 					return
 				}

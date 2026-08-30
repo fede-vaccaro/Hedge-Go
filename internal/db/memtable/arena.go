@@ -25,14 +25,11 @@ import (
 
 const cacheLineSize = 64
 
-// minChunkSize clears one maximal entry (a 255-byte key, the tag, a 64 KiB
-// value) with room to spare, so a write does not mean a malloc.
-const minChunkSize = 1 << 20
-
-// arenaCounterSlackDivisor sets the flush quantum: a shard holds
-// budget/(shards*16) bytes back before moving them into ctr.used, so the total
-// alloc returns lags the truth by at most a sixteenth of the budget.
-const arenaCounterSlackDivisor = 16
+// DefaultChunkSize is what a shard takes at a time unless Config says
+// otherwise. It clears one maximal entry (a 255-byte key, the tag, a 64 KiB
+// value) with room to spare, so a write rarely means a malloc, and is small
+// enough that a memtable grows in steps rather than in leaps.
+const DefaultChunkSize = 128 << 10
 
 // arena is the memtable's entry storage: C memory in per-shard chunk lists,
 // bumped, never freed piecewise, released whole by close().
@@ -40,42 +37,31 @@ const arenaCounterSlackDivisor = 16
 // Off the Go heap because the entry bytes are the bulk of a memtable and none
 // of it should be scanned or counted against the heap goal; striped one shard
 // per P so writers neither share a bump pointer nor false-share the entries
-// they lay down; growable so there is no capacity to run out of — the memory
-// budget is the caller's policy, applied to the total alloc returns.
+// they lay down. A shard that runs out links another chunk, so there is no
+// capacity and alloc never fails — the memory budget is only a chunk size, and
+// deciding when the memtable is full is the owner's business.
 //
 // Hand-outs are borrowed: they do not keep the arena alive, and close() leaves
 // every one of them dangling.
 type arena struct {
-	shards     []*arenaShard
-	mask       int64
-	chunkSize  int64
-	flushBytes int64
-	closed     atomic.Bool
-
-	// Out of line so the read-only fields above do not sit on a line the
-	// shards write to.
-	ctr *arenaCounters
-}
-
-type arenaCounters struct {
-	// used counts only what the shards have flushed; the rest is in their
-	// local counters.
-	used     atomic.Int64
+	shards    []*arenaShard
+	mask      int64
+	chunkSize int64
+	// reserved is the C memory held right now: whole chunks, so it runs
+	// ahead of the bytes handed out by their unfilled tails. Written once
+	// per chunk, so sharing a line with the fields above costs nothing.
 	reserved atomic.Int64
-	_        [arenaCountersPadding]byte
+	closed   atomic.Bool
 }
 
 type arenaShard struct {
 	cur atomic.Pointer[arenaChunk]
 	mu  sync.Mutex
-	// local is this shard's unflushed share of the total, on its own line
-	// so the per-entry add is uncontended.
-	local atomic.Int64
-	_     [arenaShardPadding]byte
+	_   [arenaShardPadding]byte
 }
 
 // arenaChunk is one C region and the offset into it. The header is Go memory —
-// it holds a Go pointer, which C memory may usednot — and prev links back to the
+// it holds a Go pointer, which C memory may not — and prev links back to the
 // chunk this one replaced.
 type arenaChunk struct {
 	off    atomic.Int64
@@ -85,12 +71,9 @@ type arenaChunk struct {
 }
 
 const (
-	arenaCountersPadding = cacheLineSize - 2*unsafe.Sizeof(atomic.Int64{})
-
 	arenaShardPadding = cacheLineSize -
 		unsafe.Sizeof(atomic.Pointer[arenaChunk]{}) -
-		unsafe.Sizeof(sync.Mutex{}) -
-		unsafe.Sizeof(atomic.Int64{})
+		unsafe.Sizeof(sync.Mutex{})
 
 	arenaChunkPadding = cacheLineSize -
 		unsafe.Sizeof(atomic.Int64{}) -
@@ -107,13 +90,7 @@ const (
 	_ = uint(unsafe.Sizeof(arenaShard{}) - cacheLineSize)
 	_ = uint(cacheLineSize - unsafe.Sizeof(arenaChunk{}))
 	_ = uint(unsafe.Sizeof(arenaChunk{}) - cacheLineSize)
-	_ = uint(cacheLineSize - unsafe.Sizeof(arenaCounters{}))
-	_ = uint(unsafe.Sizeof(arenaCounters{}) - cacheLineSize)
 )
-
-// emptyRegion is what a zero-byte hand-out returns: non-nil, so it is not the
-// failure.
-var emptyRegion = make([]byte, 0)
 
 func defaultArenaShards() int { return nextPow2(runtime.GOMAXPROCS(0)) }
 
@@ -134,44 +111,23 @@ func shardCount(requested int) int {
 	return n
 }
 
-func chunkSize(budget int64, shards int) int64 {
-	n := (budget / int64(shards)) &^ (cacheLineSize - 1)
-	return max(n, minChunkSize)
-}
-
-// flushQuantum is at least one byte: a budget too small to divide flushes every
-// hand-out, which is exact.
-func flushQuantum(budget int64, shards int) int64 {
-	return max(budget/(int64(shards)*arenaCounterSlackDivisor), 1)
-}
-
-// newArena sizes the chunks and the flush quantum off budget. Pass 0 shards for
-// one per P. Nothing is allocated until a writer lands on a shard.
-func newArena(budget int64, shards int) *arena {
-	if shards <= 0 {
-		shards = defaultArenaShards()
+// newArena builds an arena whose shards grow a chunk at a time. Pass 0 for
+// either argument to get the default: DefaultChunkSize, and one shard per P.
+// A small chunk exercises the growth path. Nothing is allocated until a writer
+// lands on a shard.
+func newArena(chunk int64, shards int) *arena {
+	if chunk <= 0 {
+		chunk = DefaultChunkSize
 	}
-	n := shardCount(shards)
-
-	a := newArenaWithChunkSize(chunkSize(budget, n), n)
-	a.flushBytes = flushQuantum(budget, n)
-	return a
-}
-
-// newArenaWithChunkSize lets a test ask for chunks small enough to exercise the
-// growth path.
-func newArenaWithChunkSize(chunk int64, shards int) *arena {
 	if shards <= 0 {
 		shards = defaultArenaShards()
 	}
 	n := shardCount(shards)
 
 	a := &arena{
-		shards:     make([]*arenaShard, n),
-		mask:       int64(n - 1),
-		chunkSize:  chunk,
-		flushBytes: flushQuantum(chunk, n),
-		ctr:        new(arenaCounters),
+		shards:    make([]*arenaShard, n),
+		mask:      int64(n - 1),
+		chunkSize: chunk,
 	}
 	for i := range a.shards {
 		a.shards[i] = new(arenaShard)
@@ -179,42 +135,21 @@ func newArenaWithChunkSize(chunk int64, shards int) *arena {
 	return a
 }
 
-// alloc carves n bytes off this P's shard, growing it by a chunk when it is
-// full, and returns them with the arena's running total.
-//
-// The total is batched per shard, so it is a lower bound: it misses what the
-// other shards hold unflushed, under flushBytes each. used() is the accurate
-// one. The region is nil only when the C allocator failed or the arena is
-// closed, and its bytes are not zeroed.
-func (a *arena) alloc(n int) ([]byte, int64) {
-	if n <= 0 {
-		return emptyRegion, a.used()
-	}
-
+// Alloc carves n bytes off this P's shard, growing it by a chunk when it is
+// full: the csl.Allocator the skiplist takes its nodes and values from.
+// It never returns nil — a failed malloc panics, and so does an arena that has
+// been closed — and the bytes are not zeroed.
+func (a *arena) Alloc(n int) []byte {
 	var i int64
 	if a.mask != 0 {
 		i = localArenaIndex() & a.mask
 	}
 	s := a.shards[i]
 
-	buf := s.alloc(n)
-	if buf == nil {
-		if buf = a.grow(s, n); buf == nil {
-			return nil, a.used()
-		}
+	if buf := s.alloc(n); buf != nil {
+		return buf
 	}
-
-	if s.local.Add(int64(n)) >= a.flushBytes {
-		// Swap rather than a compare: two writers on this shard can
-		// both flush, and between them each byte still moves once.
-		if d := s.local.Swap(0); d != 0 {
-			a.ctr.used.Add(d)
-		}
-	}
-
-	// Shared line read after the local one: a byte only travels local ->
-	// used, so this order can miss one in flight but never count it twice.
-	return buf, a.ctr.used.Load() + s.local.Load()
+	return a.grow(s, n)
 }
 
 func (s *arenaShard) alloc(n int) []byte {
@@ -256,7 +191,7 @@ func (a *arena) grow(s *arenaShard, n int) []byte {
 	// Checked under the mutex close() takes, so a chunk cannot be linked
 	// onto a list that has already been freed.
 	if a.closed.Load() {
-		return nil
+		panic("memtable: alloc on a closed arena")
 	}
 
 	size := a.chunkSize
@@ -265,15 +200,12 @@ func (a *arena) grow(s *arenaShard, n int) []byte {
 	}
 
 	c := newArenaChunk(size)
-	if c == nil {
-		return nil
-	}
 
 	// Bumped before it is published, so the region cannot go to two callers.
 	buf := c.alloc(n)
 	c.prev = s.cur.Load()
 	s.cur.Store(c)
-	a.ctr.reserved.Add(size)
+	a.reserved.Add(size)
 
 	return buf
 }
@@ -281,7 +213,7 @@ func (a *arena) grow(s *arenaShard, n int) []byte {
 func newArenaChunk(size int64) *arenaChunk {
 	p := C.arena_chunk_alloc(C.size_t(size))
 	if p == nil {
-		return nil
+		panic("memtable: out of memory")
 	}
 	return &arenaChunk{region: unsafe.Slice((*byte)(p), size)}
 }
@@ -300,28 +232,10 @@ func (a *arena) close() {
 		// The headers are Go memory, so prev stays readable after the
 		// region under it is gone.
 		for ; c != nil; c = c.prev {
-			a.ctr.reserved.Add(-int64(len(c.region)))
+			a.reserved.Add(-int64(len(c.region)))
 			C.free(unsafe.Pointer(unsafe.SliceData(c.region)))
 		}
 	}
-}
-
-// used is every byte handed out, flushed or not. Exact once the writers are
-// quiet.
-func (a *arena) used() int64 {
-	n := a.ctr.used.Load()
-	for _, s := range a.shards {
-		n += s.local.Load()
-	}
-	return n
-}
-
-// reserved is the C memory held right now: whole chunks, so it runs ahead of
-// used by their unfilled tails.
-func (a *arena) reserved() int64 { return a.ctr.reserved.Load() }
-
-func (a *arena) usedSlack() int64 {
-	return int64(len(a.shards)) * a.flushBytes
 }
 
 // Go exposes no "which P am I on", so this is the hint internal/db/wal already

@@ -1,4 +1,4 @@
-package cslbench
+package csl
 
 import (
 	"bytes"
@@ -77,7 +77,7 @@ func newNode(alloc Allocator, key []byte, seq uint64, tag byte, value []byte, le
 
 	buf := alloc.Alloc(int(align8(towerOff + numNexts*ptrSize + uintptr(len(key)))))
 	if buf == nil {
-		panic("cslbench: the allocator handed out nothing; is it closed?")
+		panic("csl: the allocator handed out nothing; is it closed?")
 	}
 
 	clear(buf[:towerOff+numNexts*ptrSize])
@@ -90,7 +90,7 @@ func newNode(alloc Allocator, key []byte, seq uint64, tag byte, value []byte, le
 
 	vbuf := alloc.Alloc(int(align8(uintptr(len(value)) + 1)))
 	if vbuf == nil {
-		panic("cslbench: the allocator handed out nothing; is it closed?")
+		panic("csl: the allocator handed out nothing; is it closed?")
 	}
 	vbuf[0] = tag
 	copy(vbuf[1:], value)

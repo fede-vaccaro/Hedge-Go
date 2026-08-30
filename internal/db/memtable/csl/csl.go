@@ -1,4 +1,4 @@
-package cslbench
+package csl
 
 import (
 	"math/rand/v2"

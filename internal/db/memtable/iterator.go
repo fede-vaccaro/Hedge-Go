@@ -3,7 +3,7 @@ package memtable
 import (
 	"math"
 
-	"hedgedb/go/internal/db/memtable/cslbench"
+	"hedgedb/go/internal/db/memtable/csl"
 )
 
 // Iterator is a forward cursor over every entry in the memtable, in internal
@@ -18,7 +18,7 @@ import (
 // the memtable. A cursor sees concurrent Puts, so take it after the memtable
 // has been sealed if a stable snapshot is what you want.
 type Iterator struct {
-	it cslbench.Iterator
+	it csl.Iterator
 }
 
 // Iterator returns a cursor already positioned on the first entry, so the

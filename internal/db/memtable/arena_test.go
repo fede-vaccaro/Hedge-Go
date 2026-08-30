@@ -1,8 +1,8 @@
 package memtable
 
 import (
+	"fmt"
 	"runtime"
-	"slices"
 	"sync"
 	"testing"
 	"unsafe"
@@ -46,7 +46,7 @@ func chunkCount(s *arenaShard) int {
 func newUnstripedArena(t *testing.T, chunk int64) *arena {
 	t.Helper()
 
-	a := newArenaWithChunkSize(chunk, 1)
+	a := newArena(chunk, 1)
 	if len(a.shards) != 1 {
 		t.Fatalf("built %d shards, want 1", len(a.shards))
 	}
@@ -64,30 +64,20 @@ func TestArenaAllocDistinct(t *testing.T) {
 		regions [][]byte
 	)
 	for _, n := range sizes {
-		buf, used := a.alloc(n)
-		if buf == nil {
-			t.Fatalf("alloc(%d): nil", n)
-		}
+		buf := a.Alloc(n)
 		if len(buf) != n {
-			t.Errorf("alloc(%d): len = %d", n, len(buf))
+			t.Errorf("Alloc(%d): len = %d", n, len(buf))
 		}
 		if cap(buf) != n {
-			t.Errorf("alloc(%d): cap = %d, want %d", n, cap(buf), n)
+			t.Errorf("Alloc(%d): cap = %d, want %d", n, cap(buf), n)
 		}
 		if got := shardOffset(t, a.shards[0], buf); got != wantOff {
-			t.Errorf("alloc(%d) landed at %d, want %d: hand-outs must be contiguous",
+			t.Errorf("Alloc(%d) landed at %d, want %d: hand-outs must be contiguous",
 				n, got, wantOff)
 		}
 
 		wantOff += n
 		regions = append(regions, buf)
-
-		if used != int64(wantOff) {
-			t.Errorf("alloc(%d) reported %d bytes used, want %d", n, used, wantOff)
-		}
-		if got := a.used(); got != int64(wantOff) {
-			t.Errorf("used() = %d, want %d", got, wantOff)
-		}
 	}
 
 	// Writing one region must not disturb any other.
@@ -117,10 +107,7 @@ func TestArenaGrowsChunks(t *testing.T) {
 	// Exactly one chunk's worth, so the next alloc has to grow.
 	var first [][]byte
 	for range perChunk {
-		buf, _ := a.alloc(n)
-		if buf == nil {
-			t.Fatal("alloc: nil, the arena grows on demand")
-		}
+		buf := a.Alloc(n)
 		for i := range buf {
 			buf[i] = 0xAA
 		}
@@ -130,22 +117,16 @@ func TestArenaGrowsChunks(t *testing.T) {
 	if got := chunkCount(a.shards[0]); got != 1 {
 		t.Fatalf("the shard holds %d chunks after one chunk's worth, want 1", got)
 	}
-	if got, want := a.reserved(), int64(testChunkSize); got != want {
-		t.Errorf("reserved() = %d, want %d", got, want)
+	if got, want := a.reserved.Load(), int64(testChunkSize); got != want {
+		t.Errorf("reserved = %d, want %d", got, want)
 	}
 
-	buf, used := a.alloc(n)
-	if buf == nil {
-		t.Fatal("alloc past the first chunk: nil, the shard should have grown")
-	}
+	buf := a.Alloc(n)
 	if got := chunkCount(a.shards[0]); got != 2 {
 		t.Errorf("the shard holds %d chunks, want 2", got)
 	}
-	if got, want := a.reserved(), int64(2*testChunkSize); got != want {
-		t.Errorf("reserved() = %d, want %d", got, want)
-	}
-	if want := int64((perChunk + 1) * n); used != want {
-		t.Errorf("alloc reported %d bytes used, want %d", used, want)
+	if got, want := a.reserved.Load(), int64(2*testChunkSize); got != want {
+		t.Errorf("reserved = %d, want %d", got, want)
 	}
 	if got := shardOffset(t, a.shards[0], buf); got != 0 {
 		t.Errorf("the first hand-out of a fresh chunk landed at %d, want 0", got)
@@ -172,18 +153,12 @@ func TestArenaOversizedEntry(t *testing.T) {
 
 	const n = 3*testChunkSize + 7
 
-	buf, used := a.alloc(n)
-	if buf == nil {
-		t.Fatal("alloc of more than a chunk: nil")
-	}
+	buf := a.Alloc(n)
 	if len(buf) != n {
 		t.Errorf("len = %d, want %d", len(buf), n)
 	}
-	if used != int64(n) {
-		t.Errorf("used = %d, want %d", used, n)
-	}
-	if got := a.reserved(); got < int64(n) {
-		t.Errorf("reserved() = %d, under the %d bytes handed out", got, n)
+	if got := a.reserved.Load(); got < int64(n) {
+		t.Errorf("reserved = %d, under the %d bytes handed out", got, n)
 	}
 
 	for i := range buf {
@@ -196,50 +171,37 @@ func TestArenaOversizedEntry(t *testing.T) {
 	}
 }
 
-func TestArenaZeroAlloc(t *testing.T) {
-	a := newUnstripedArena(t, testChunkSize)
-
-	buf, used := a.alloc(0)
-	if buf == nil || len(buf) != 0 {
-		t.Errorf("alloc(0) = %v, want an empty region", buf)
-	}
-	if used != 0 {
-		t.Errorf("alloc(0) reported %d bytes used, want 0", used)
-	}
-	if got := a.reserved(); got != 0 {
-		t.Errorf("reserved() = %d after alloc(0), want 0", got)
-	}
-}
-
 // TestArenaClose: the memory comes back, once.
 func TestArenaClose(t *testing.T) {
-	a := newArenaWithChunkSize(testChunkSize, 1)
+	a := newArena(testChunkSize, 1)
 
 	for range 8 {
-		if buf, _ := a.alloc(64); buf == nil {
-			t.Fatal("alloc: nil")
-		}
+		a.Alloc(64)
 	}
-	if got := a.reserved(); got == 0 {
-		t.Fatal("reserved() = 0 after allocating, want the chunks it took")
+	if got := a.reserved.Load(); got == 0 {
+		t.Fatal("reserved = 0 after allocating, want the chunks it took")
 	}
 
 	a.close()
 
-	if got := a.reserved(); got != 0 {
-		t.Errorf("reserved() = %d after close(), want 0: a chunk was not freed", got)
-	}
-	if buf, _ := a.alloc(1); buf != nil {
-		t.Error("alloc on a closed arena: got a region, want nil")
-	}
-	// used() is history: closing does not unsay what was handed out.
-	if got, want := a.used(), int64(8*64); got != want {
-		t.Errorf("used() = %d after close(), want %d", got, want)
+	if got := a.reserved.Load(); got != 0 {
+		t.Errorf("reserved = %d after close(), want 0: a chunk was not freed", got)
 	}
 
+	// Allocating from freed memory is a bug in the caller, not a value the
+	// arena can return.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("Alloc on a closed arena returned, want a panic")
+			}
+		}()
+		a.Alloc(1)
+	}()
+
 	a.close()
-	if got := a.reserved(); got != 0 {
-		t.Errorf("reserved() = %d after a second close(), want 0", got)
+	if got := a.reserved.Load(); got != 0 {
+		t.Errorf("reserved = %d after a second close(), want 0", got)
 	}
 }
 
@@ -260,40 +222,26 @@ func TestShardCount(t *testing.T) {
 	}
 }
 
-func TestChunkSize(t *testing.T) {
-	const mib = 1 << 20
+func TestDefaultChunkSize(t *testing.T) {
+	a := newArena(0, 0)
+	defer a.close()
 
-	for _, tc := range []struct {
-		budget int64
-		shards int
-		want   int64
-	}{
-		{64 * mib, 8, 8 * mib},
-		{64 * mib, 1, 64 * mib},
-		{8 * mib, 32, minChunkSize},
-		{1024, 8, minChunkSize},
-		{0, 8, minChunkSize},
-	} {
-		got := chunkSize(tc.budget, tc.shards)
-		if got != tc.want {
-			t.Errorf("chunkSize(%d, %d) = %d, want %d", tc.budget, tc.shards, got, tc.want)
-		}
-		if got%cacheLineSize != 0 {
-			t.Errorf("chunkSize(%d, %d) = %d, not a whole number of cache lines",
-				tc.budget, tc.shards, got)
-		}
+	if got := a.chunkSize; got != DefaultChunkSize {
+		t.Errorf("chunkSize = %d, want the default of %d", got, int64(DefaultChunkSize))
 	}
-
-	// A chunk has to clear one maximal entry.
-	if minChunkSize <= 1<<16+256 {
-		t.Errorf("minChunkSize = %d, too small for one entry", int64(minChunkSize))
+	if DefaultChunkSize%cacheLineSize != 0 {
+		t.Errorf("DefaultChunkSize = %d, not a whole number of cache lines", int64(DefaultChunkSize))
+	}
+	// A chunk has to clear one maximal entry without growing.
+	if DefaultChunkSize <= 1<<16+256 {
+		t.Errorf("DefaultChunkSize = %d, too small for one entry", int64(DefaultChunkSize))
 	}
 }
 
 func TestArenaShardsAreDisjoint(t *testing.T) {
 	const shards = 8
 
-	a := newArenaWithChunkSize(testChunkSize, shards)
+	a := newArena(testChunkSize, shards)
 	defer a.close()
 
 	if len(a.shards) != shards {
@@ -303,17 +251,14 @@ func TestArenaShardsAreDisjoint(t *testing.T) {
 		t.Errorf("mask = %d, want %d", got, want)
 	}
 
-	if got := a.reserved(); got != 0 {
-		t.Errorf("reserved() = %d on a fresh arena, want 0", got)
+	if got := a.reserved.Load(); got != 0 {
+		t.Errorf("reserved = %d on a fresh arena, want 0", got)
 	}
 
-	// grow rather than alloc, so this reaches every shard rather than
+	// grow rather than Alloc, so this reaches every shard rather than
 	// whichever one the local index picks.
 	for i, s := range a.shards {
 		buf := a.grow(s, testChunkSize)
-		if buf == nil {
-			t.Fatalf("shard %d: could not take a chunk", i)
-		}
 		for j := range buf {
 			buf[j] = byte(i + 1)
 		}
@@ -331,8 +276,8 @@ func TestArenaShardsAreDisjoint(t *testing.T) {
 		}
 	}
 
-	if got, want := a.reserved(), int64(shards*testChunkSize); got != want {
-		t.Errorf("reserved() = %d, want %d", got, want)
+	if got, want := a.reserved.Load(), int64(shards*testChunkSize); got != want {
+		t.Errorf("reserved = %d, want %d", got, want)
 	}
 }
 
@@ -346,11 +291,10 @@ func TestArenaConcurrentAlloc(t *testing.T) {
 	)
 
 	numThreads := runtime.GOMAXPROCS(0)
-	a := newArenaWithChunkSize(testChunkSize, 0)
+	a := newArena(testChunkSize, 0)
 	defer a.close()
 
 	handedOut := make([][][]byte, numThreads)
-	totals := make([][]int64, numThreads)
 
 	var wg sync.WaitGroup
 	for id := range numThreads {
@@ -359,21 +303,14 @@ func TestArenaConcurrentAlloc(t *testing.T) {
 			defer wg.Done()
 
 			mine := make([][]byte, 0, allocsPerThread)
-			seen := make([]int64, 0, allocsPerThread)
 			for range allocsPerThread {
-				buf, used := a.alloc(allocSize)
-				if buf == nil {
-					t.Errorf("thread %d: alloc returned nil", id)
-					return
-				}
+				buf := a.Alloc(allocSize)
 				for i := range buf {
 					buf[i] = byte(id + 1)
 				}
 				mine = append(mine, buf)
-				seen = append(seen, used)
 			}
 			handedOut[id] = mine
-			totals[id] = seen
 		}()
 	}
 	wg.Wait()
@@ -391,33 +328,97 @@ func TestArenaConcurrentAlloc(t *testing.T) {
 		}
 	}
 
-	want := int64(numThreads * allocsPerThread * allocSize)
+	if want := int64(numThreads * allocsPerThread * allocSize); a.reserved.Load() < want {
+		t.Errorf("reserved = %d, under the %d bytes handed out", a.reserved.Load(), want)
+	}
+}
 
-	// The totals are batched, so they repeat and none is exact. What must
-	// hold: no writer is told about a byte that was not handed out, and the
-	// lag stays inside one unflushed quantum per shard.
-	var seen []int64
-	for _, ts := range totals {
-		seen = append(seen, ts...)
-	}
-	slices.Sort(seen)
+// TestArenaRealisticChunks is the growth path at the scale it runs at in
+// production: chunks of tens to hundreds of kilobytes rather than the 256-byte
+// ones the unit tests use, every shard in play, and enough entry-sized hand-outs
+// that each arena works its way through several chunks.
+func TestArenaRealisticChunks(t *testing.T) {
+	const (
+		entrySize   = benchKeyLen + entryOverhead + benchValueLen
+		wantChunks  = 6 // at least this many chunks over the whole arena
+		minPerChunk = 4 // sanity: a chunk holds many entries at these sizes
+	)
 
-	if len(seen) > 0 && seen[len(seen)-1] > want {
-		t.Errorf("an alloc reported %d bytes used, over the %d handed out: the total overcounts",
-			seen[len(seen)-1], want)
-	}
-	if len(seen) > 0 {
-		if lag := want - seen[len(seen)-1]; lag > a.usedSlack() {
-			t.Errorf("the last alloc reported %d bytes used, %d behind the %d handed out: more than the %d of slack",
-				seen[len(seen)-1], lag, want, a.usedSlack())
-		}
-	}
+	for _, chunk := range []int64{64 << 10, 128 << 10, 256 << 10} {
+		t.Run(fmt.Sprintf("chunk=%dKiB", chunk>>10), func(t *testing.T) {
+			a := newArena(chunk, 0)
+			defer a.close()
 
-	if got := a.used(); got != want {
-		t.Errorf("used() = %d, want %d", got, want)
-	}
-	if got := a.reserved(); got < want {
-		t.Errorf("reserved() = %d, under the %d bytes handed out", got, want)
+			if chunk/entrySize < minPerChunk {
+				t.Fatalf("a chunk of %d holds only %d entries", chunk, chunk/entrySize)
+			}
+
+			// Sized off the chunk, not the shard count, so every
+			// case crosses the same number of boundaries however
+			// many shards this machine has.
+			numThreads := runtime.GOMAXPROCS(0)
+			total := int(wantChunks * chunk / entrySize)
+			perThread := total/numThreads + 1
+
+			handedOut := make([][][]byte, numThreads)
+
+			var wg sync.WaitGroup
+			for id := range numThreads {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+
+					mine := make([][]byte, 0, perThread)
+					for range perThread {
+						buf := a.Alloc(entrySize)
+						for i := range buf {
+							buf[i] = byte(id + 1)
+						}
+						mine = append(mine, buf)
+					}
+					handedOut[id] = mine
+				}()
+			}
+			wg.Wait()
+
+			for id, mine := range handedOut {
+				for n, buf := range mine {
+					for i, b := range buf {
+						if want := byte(id + 1); b != want {
+							t.Fatalf("thread %d alloc %d byte %d = %d, want %d: regions overlap",
+								id, n, i, b, want)
+						}
+					}
+				}
+			}
+
+			// The counter and the lists have to tell the same story.
+			var (
+				chunks int
+				mapped int64
+			)
+			for _, s := range a.shards {
+				for c := s.cur.Load(); c != nil; c = c.prev {
+					chunks++
+					mapped += int64(len(c.region))
+				}
+			}
+			if got := a.reserved.Load(); got != mapped {
+				t.Errorf("reserved = %d, but the shards hold %d bytes of chunk", got, mapped)
+			}
+			if handed := int64(numThreads*perThread) * entrySize; mapped < handed {
+				t.Errorf("the arena mapped %d bytes for %d handed out", mapped, handed)
+			}
+			if chunks < wantChunks {
+				t.Errorf("the arena took %d chunks of %d bytes, want at least %d: it is not growing",
+					chunks, chunk, wantChunks)
+			}
+
+			a.close()
+			if got := a.reserved.Load(); got != 0 {
+				t.Errorf("reserved = %d after close(), want 0: %d chunks were not all freed", got, chunks)
+			}
+		})
 	}
 }
 
@@ -429,7 +430,7 @@ func TestArenaStripesAcrossShards(t *testing.T) {
 		t.Skip("striping needs more than one P")
 	}
 
-	a := newArenaWithChunkSize(testChunkSize, 0)
+	a := newArena(testChunkSize, 0)
 	defer a.close()
 
 	if len(a.shards) < 2 {
@@ -442,10 +443,7 @@ func TestArenaStripesAcrossShards(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 5000 {
-				if buf, _ := a.alloc(64); buf == nil {
-					t.Error("alloc returned nil")
-					return
-				}
+				a.Alloc(64)
 			}
 		}()
 	}

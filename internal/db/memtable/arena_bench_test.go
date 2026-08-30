@@ -25,24 +25,14 @@ import (
 const benchAllocSize = benchKeyLen + entryOverhead + benchValueLen
 
 // benchAllocsPerThread is how many hand-outs each goroutine takes per
-// iteration.
+// iteration: enough that a thread works its way through several chunks, so the
+// number includes the swaps a real writer pays for.
 const benchAllocsPerThread = 5_000
-
-// benchArenaBudget builds the arena from a budget rather than a chunk size,
-// because the budget sets the flush quantum too, and a quantum from an
-// artificially small chunk would measure a contention no real memtable sees.
-//
-// It is sized so one thread's whole run fits in one chunk: otherwise the
-// benchmark measures chunk swaps instead of hand-outs.
-func benchArenaBudget() int64 {
-	perThread := int64(benchAllocsPerThread*benchAllocSize) + cacheLineSize
-	return max(perThread, minChunkSize) * int64(defaultArenaShards())
-}
 
 // runAllocBench drives numThreads goroutines through alloc. reset runs with the
 // timer stopped before every iteration, since a bump pointer cannot be rewound,
 // and is where the previous iteration's arena is freed.
-func runAllocBench(b *testing.B, numThreads int, reset func(), alloc func() bool) {
+func runAllocBench(b *testing.B, numThreads int, reset func(), alloc func()) {
 	b.Helper()
 
 	b.ReportAllocs()
@@ -59,10 +49,7 @@ func runAllocBench(b *testing.B, numThreads int, reset func(), alloc func() bool
 			go func() {
 				defer wg.Done()
 				for range benchAllocsPerThread {
-					if !alloc() {
-						b.Error("alloc failed, the arena is sized to fit")
-						return
-					}
+					alloc()
 				}
 			}()
 		}
@@ -74,8 +61,6 @@ func runAllocBench(b *testing.B, numThreads int, reset func(), alloc func() bool
 }
 
 func BenchmarkArenaAlloc(b *testing.B) {
-	budget := benchArenaBudget()
-
 	for _, numThreads := range threadCounts() {
 		for _, v := range []struct {
 			name   string
@@ -97,12 +82,9 @@ func BenchmarkArenaAlloc(b *testing.B) {
 						if a != nil {
 							a.close()
 						}
-						a = newArena(budget, v.shards)
+						a = newArena(0, v.shards)
 					},
-					func() bool {
-						buf, _ := a.alloc(benchAllocSize)
-						return buf != nil
-					})
+					func() { a.Alloc(benchAllocSize) })
 			})
 		}
 
@@ -110,13 +92,12 @@ func BenchmarkArenaAlloc(b *testing.B) {
 		b.Run(fmt.Sprintf("make/threads=%d", numThreads), func(b *testing.B) {
 			runAllocBench(b, numThreads,
 				func() {},
-				func() bool {
+				func() {
 					// Kept alive to the end of the iteration,
 					// as an entry would be, so this pays for
 					// real heap growth and not just a stack
 					// slot.
 					sink(make([]byte, benchAllocSize))
-					return true
 				})
 		})
 	}
@@ -150,7 +131,6 @@ func BenchmarkPutShards(b *testing.B) {
 		} {
 			b.Run(fmt.Sprintf("%s/threads=%d", v.name, numThreads), func(b *testing.B) {
 				cfg := DefaultConfig()
-				cfg.MemoryBudget = benchBudget
 				cfg.ArenaShards = v.shards
 
 				b.ReportAllocs()
