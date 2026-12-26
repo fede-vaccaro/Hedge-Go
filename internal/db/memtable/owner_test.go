@@ -542,3 +542,37 @@ func TestPinnedAcrossClose(t *testing.T) {
 		t.Fatal("closed pinned cursor")
 	}
 }
+
+func TestOwnerConfiguredBlockSize(t *testing.T) {
+	cfg := OwnerConfig{Writers: 1, WALDir: t.TempDir()}
+	cfg.Block.BlockSize = 2048
+	o := openOwner(t, cfg)
+	key := []byte("key")
+	if err := o.Put(t.Context(), key, make([]byte, 3072), KindValue, true); err != record.ErrTooLarge || o.seq.last.Load() != 0 {
+		t.Fatalf("oversized write: %v, sequence %d", err, o.seq.last.Load())
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Block.BlockSize = 8192
+	value := bytes.Repeat([]byte("v"), 5120)
+	o = openOwner(t, cfg)
+	if err := o.Put(t.Context(), key, value, KindValue, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	small := cfg
+	small.Block.BlockSize = 2048
+	if reopened, err := Open(small); !errors.Is(err, record.ErrTooLarge) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("replayed large entry into small block: %v", err)
+	}
+	o = openOwner(t, cfg)
+	checkOwner(t, o, string(key), string(value), KindValue)
+}

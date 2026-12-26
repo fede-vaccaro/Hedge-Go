@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/cespare/xxhash"
 )
 
 const testSeed = 4242
@@ -606,6 +608,105 @@ func runRoundTrip(t *testing.T, dist dataDistribution) {
 		}
 		if got != nil {
 			t.Fatalf("Find(key %d) found %d bytes for a key that was never pushed", i, len(got))
+		}
+	}
+}
+
+func TestBlockSizes(t *testing.T) {
+	for _, size := range []int{512, 2048, 3000, 4096, 8192, 65536, 65537, 128 << 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			cfg := DefaultBlockCfg()
+			cfg.BlockSize = size
+			e := NewEncoderWithBuf(cfg, make([]byte, size))
+			var keys, values [][]byte
+			for i := 0; ; i++ {
+				key := binary.BigEndian.AppendUint32(nil, uint32(i))
+				value := bytes.Repeat([]byte{byte(i)}, 127+i%3)
+				err := e.Push(key, value)
+				if err == ErrBufferFull {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				keys = append(keys, key)
+				values = append(values, value)
+			}
+			if len(e.Bytes()) != size || len(keys) == 0 {
+				t.Fatalf("got %d bytes, %d entries", len(e.Bytes()), len(keys))
+			}
+			d := NewBlockDecoder(cfg, e.Bytes())
+			gotKeys, gotValues := collectAll(t, d)
+			if !slices.EqualFunc(keys, gotKeys, bytes.Equal) || !slices.EqualFunc(values, gotValues, bytes.Equal) {
+				t.Fatal("iteration differs from input")
+			}
+			for i, k := range keys {
+				if v, err := d.Find(k); err != nil || !bytes.Equal(v, values[i]) {
+					t.Fatalf("Find(%d): got %d bytes, %v", i, len(v), err)
+				}
+			}
+		})
+	}
+}
+
+func TestWideRestartOffset(t *testing.T) {
+	cfg := BlockCfg{BlockSize: 128 << 10, RestartGroupSize: 1}
+	keys := [][]byte{[]byte("a"), []byte("b")}
+	values := [][]byte{make([]byte, 65536-5), []byte("last")}
+	d := NewBlockDecoder(cfg, encodeBlock(t, cfg, keys, values))
+	if got, err := d.Find(keys[1]); err != nil || !bytes.Equal(got, values[1]) {
+		t.Fatalf("Find at offset 65536: %q, %v", got, err)
+	}
+	if d.offsets[1] != 65536 {
+		t.Fatal(d.offsets)
+	}
+}
+
+func TestWideCounts(t *testing.T) {
+	cfg := BlockCfg{BlockSize: 1 << 20, RestartGroupSize: 1}
+	e := NewEncoder(cfg)
+	var key [4]byte
+	const count = 1 << 16
+	for i := range count {
+		binary.BigEndian.PutUint32(key[:], uint32(i))
+		if err := e.Push(key[:], key[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	d := NewBlockDecoder(cfg, e.Bytes())
+	if n, err := d.KvCount(); err != nil || n != count || len(d.offsets) != count {
+		t.Fatalf("entries %d, restarts %d, error %v", n, len(d.offsets), err)
+	}
+	if got, err := d.Find(key[:]); err != nil || !bytes.Equal(got, key[:]) {
+		t.Fatalf("last key: %x, %v", got, err)
+	}
+}
+
+func TestInvalidBlockConfig(t *testing.T) {
+	for _, cfg := range []BlockCfg{{-1, 4}, {14, 4}, {4096, 0}, {4096, 3}} {
+		if cfg.Validate() == nil || cfg.Fits(1, 0) {
+			t.Fatalf("accepted invalid settings %+v", cfg)
+		}
+		if _, err := NewBlockDecoder(cfg, nil).KvCount(); !errors.Is(err, ErrInvalidBlockSize) && !errors.Is(err, ErrInvalidRestartGroupSize) {
+			t.Fatalf("%+v: %v", cfg, err)
+		}
+	}
+}
+
+func TestInvalidWideTrailer(t *testing.T) {
+	cfg := BlockCfg{BlockSize: 128 << 10, RestartGroupSize: 1}
+	buf := encodeBlock(t, cfg, [][]byte{[]byte("a"), []byte("b")}, [][]byte{nil, nil})
+	for _, field := range []int{1, 2, 3} {
+		bad := slices.Clone(buf)
+		pos := len(bad) - cfg.trailerLen(2) + field*cfg.indexWidth()
+		binary.BigEndian.PutUint32(bad[pos:], ^uint32(0))
+		end := len(bad) - SizeOfChecksum
+		binary.BigEndian.PutUint32(bad[end:], uint32(xxhash.Sum64(bad[:end])))
+		if _, err := NewBlockDecoder(cfg, bad).Find([]byte("b")); !errors.Is(err, ErrInvalidTrailer) {
+			t.Fatalf("field %d: %v", field, err)
 		}
 	}
 }

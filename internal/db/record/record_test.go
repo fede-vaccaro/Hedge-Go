@@ -45,3 +45,24 @@ func TestInlineLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestConfiguredInlineLimit(t *testing.T) {
+	for _, tc := range []struct{ size, limit int }{
+		{2048, 2023},
+		{8192, 8167},
+		{65536, 65510},
+		{128 << 10, MaxPayloadLen - 1},
+	} {
+		cfg := block.BlockCfg{BlockSize: tc.size, RestartGroupSize: 4}
+		for _, size := range []int{tc.limit, tc.limit + 1} {
+			e := Entry{Key: []byte("k"), Value: make([]byte, size), Kind: KindValue}
+			want := size == tc.limit
+			payload := e.AppendPayload(nil)
+			_, err := DecodeForBlock(e.Key, payload, cfg)
+			fits := len(payload) <= MaxPayloadLen && block.NewEncoder(cfg).Push(e.Key, e.AppendPayload(make([]byte, 8))) == nil
+			if (e.ValidateForBlock(cfg) == nil) != want || (err == nil) != want || fits != want {
+				t.Fatalf("block %d value %d fits=%v decode=%v", tc.size, size, fits, err)
+			}
+		}
+	}
+}

@@ -37,6 +37,7 @@ func (g *generation) close() error {
 }
 
 func (o *Owner) newGeneration(slot wal.Config, recoverLog bool) (*generation, error) {
+	slot.Block = o.cfg.Block
 	if slot.Generation == 0 {
 		return nil, errors.New("wal generation overflow")
 	}
@@ -51,7 +52,7 @@ func (o *Owner) newGeneration(slot wal.Config, recoverLog bool) (*generation, er
 	}
 	if recoverLog {
 		if err := wal.Replay(slot.Paths(), func(raw wal.Entry) error {
-			e, err := record.Decode(raw.Key, raw.Payload)
+			e, err := record.DecodeForBlock(raw.Key, raw.Payload, slot.Block)
 			if err != nil {
 				return err
 			}

@@ -135,19 +135,21 @@ func TestWriteThresholdAndRollback(t *testing.T) {
 	var wf walFile
 	e := record.Entry{Key: []byte("k"), Kind: record.KindValue}
 	batch := []record.Entry{e, e, e}
+	cfg := Config{SyncInterval: 80}
 	for i, want := range []int{0, 1, 1, 2, 3, 4} {
-		if err := wf.appendBatch(&f, uint64(i*3), batch, 80, i == 5); err != nil || f.syncs != want || f.writes != i+1 {
+		if err := wf.appendBatch(&f, uint64(i*3), batch, cfg, i == 5); err != nil || f.syncs != want || f.writes != i+1 {
 			t.Fatal(i, f.syncs, f.writes, err)
 		}
 	}
 	size := f.Len()
 	f.short = true
-	if err := wf.appendBatch(&f, 18, batch, 80, false); !errors.Is(err, io.ErrShortWrite) {
+	if err := wf.appendBatch(&f, 18, batch, cfg, false); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(err)
 	}
 	f.short = false
 	f.syncErr = errors.New("sync failed")
-	if err := wf.appendBatch(&f, 18, batch, 1, false); !errors.Is(err, f.syncErr) {
+	cfg.SyncInterval = 1
+	if err := wf.appendBatch(&f, 18, batch, cfg, false); !errors.Is(err, f.syncErr) {
 		t.Fatal(err)
 	}
 	if f.Len() != size || wf.bytesWritten != uint64(size) {

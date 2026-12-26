@@ -7,10 +7,14 @@ import (
 	"sync"
 	"unsafe"
 
+	"hedgedb/go/internal/db/block"
 	"hedgedb/go/internal/db/record"
 )
 
 type OwnerConfig struct {
+	// Block controls inline record limits for writes and replay. Zero fields
+	// use the block defaults. Supply the same settings when reopening the WAL.
+	Block        block.BlockCfg
 	Table        Config
 	Writers      int
 	QueueSize    int
@@ -46,6 +50,10 @@ type Owner struct {
 }
 
 func Open(cfg OwnerConfig) (*Owner, error) {
+	cfg.Block = cfg.Block.WithDefaults()
+	if err := cfg.Block.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.Writers < 0 || cfg.BatchSize < 0 || cfg.QueueSize < 0 || cfg.Budget < 0 || cfg.FileSizeHint < 0 {
 		return nil, errors.New("negative writer configuration")
 	}
@@ -91,7 +99,7 @@ func Open(cfg OwnerConfig) (*Owner, error) {
 
 func (o *Owner) Put(ctx context.Context, key, value []byte, kind Kind, syncWrite bool) error {
 	e := record.Entry{Key: key, Value: value, Kind: kind}
-	if err := e.Validate(); err != nil {
+	if err := e.ValidateForBlock(o.cfg.Block); err != nil {
 		return err
 	}
 	if syncWrite && o.cfg.WALDir == "" {

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"hedgedb/go/internal/db/block"
 	"hedgedb/go/internal/db/keys"
 	"hedgedb/go/internal/db/record"
 
@@ -53,6 +54,8 @@ type Config struct {
 	FileSizeHint int64
 	SyncInterval uint64
 	Generation   uint64
+	// Block controls inline limits for AppendBatch. Zero fields use the block defaults.
+	Block block.BlockCfg
 }
 
 const cacheLineSize = 64
@@ -96,6 +99,9 @@ func EntryLen(keyLen, valueLen int) int {
 
 // New opens, creating them if needed, the NThreads log files of one slot.
 func New(cfg Config) (*WAL, error) {
+	if err := cfg.Block.WithDefaults().Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.BasePath == "" {
 		return nil, ErrInvalidBasePath
 	}
@@ -218,13 +224,14 @@ func (w *WAL) AppendBatch(writer int, first uint64, entries []record.Entry, sync
 		return ErrClosed
 	}
 
-	return wf.appendBatch(wf.f, first, entries, w.cfg.SyncInterval, syncWrite)
+	return wf.appendBatch(wf.f, first, entries, w.cfg, syncWrite)
 }
 
-func (wf *walFile) appendBatch(f logWriter, first uint64, entries []record.Entry, interval uint64, syncWrite bool) error {
+func (wf *walFile) appendBatch(f logWriter, first uint64, entries []record.Entry, cfg Config, syncWrite bool) error {
+	blockCfg := cfg.Block.WithDefaults()
 	wf.buf = wf.buf[:0]
 	for i, e := range entries {
-		if err := e.Validate(); err != nil {
+		if err := e.ValidateForBlock(blockCfg); err != nil {
 			return err
 		}
 		start := len(wf.buf)
@@ -232,7 +239,7 @@ func (wf *walFile) appendBatch(f logWriter, first uint64, entries []record.Entry
 		wf.buf = e.AppendPayload(wf.buf)
 		wf.buf = appendChecksum(wf.buf, start)
 	}
-	return wf.write(f, interval, syncWrite)
+	return wf.write(f, cfg.SyncInterval, syncWrite)
 }
 
 func appendHeader(buf []byte, seq uint64, key []byte, size int) []byte {

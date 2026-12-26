@@ -41,6 +41,12 @@ type Entry struct {
 }
 
 func (e Entry) Validate() error {
+	return e.ValidateForBlock(block.DefaultBlockCfg())
+}
+
+// ValidateForBlock checks the tagged WAL payload and the inline SST entry,
+// which also carries an eight-byte sequence number.
+func (e Entry) ValidateForBlock(cfg block.BlockCfg) error {
 	if len(e.Key) < keys.MinKeyLen || len(e.Key) > keys.MaxKeyLen {
 		return keys.ErrInvalidKeyLen
 	}
@@ -50,7 +56,7 @@ func (e Entry) Validate() error {
 	if e.Kind == KindTombstone && len(e.Value) != 0 {
 		return ErrTombstoneValue
 	}
-	if len(e.Value) >= MaxPayloadLen || !block.DefaultBlockCfg().Fits(len(e.Key), 8+1+len(e.Value)) {
+	if len(e.Value) >= MaxPayloadLen || !cfg.Fits(len(e.Key), 8+1+len(e.Value)) {
 		return ErrTooLarge
 	}
 	return nil
@@ -61,9 +67,14 @@ func (e Entry) AppendPayload(dst []byte) []byte {
 }
 
 func Decode(key, payload []byte) (Entry, error) {
+	return DecodeForBlock(key, payload, block.DefaultBlockCfg())
+}
+
+// DecodeForBlock decodes a WAL payload and checks its fit in the target block.
+func DecodeForBlock(key, payload []byte, cfg block.BlockCfg) (Entry, error) {
 	if len(payload) == 0 {
 		return Entry{}, ErrInvalidKind
 	}
 	e := Entry{Key: key, Kind: Kind(payload[0]), Value: payload[1:]}
-	return e, e.Validate()
+	return e, e.ValidateForBlock(cfg)
 }
